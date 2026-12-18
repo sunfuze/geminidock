@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/hejingzhouai/geminidock">
+<a href="https://github.com/sunfuze/geminidock">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo.svg" />
@@ -51,6 +51,14 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 
 **GeminiDock（`v1.4.0`）** 是 MIT 开源的本地子代理桥接工具。它不抓包、不反代、不提取 Cookie/Token，仅通过 macOS 官方辅助功能 API（`AXUIElement`）与预建的**复用会话池**，把独立编码、写测试、文档与仓内调研任务后台投递给本机已登录的 `/Applications/Gemini.app`，自动回收 `<项目>/.gemini-task/<id>/result.md` 并支持在同一对话内追问——全程不抢前台、不盖窗口、不动鼠标键盘与剪贴板。
 
+> [!NOTE]
+> **关于本仓库**：这是 [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock) 的 fork，由 [sunfuze/geminidock](https://github.com/sunfuze/geminidock) 独立维护，不再向上游提交 PR。在上游基础上主要增加了：
+> - **MCP 2026-07-28 协议与 Tasks 扩展**：Claude Code 等新版客户端调用 `dispatch` / `followup` 时会立即转为后台任务，完成后自动取回结果；旧版 `initialize` 握手与 2025-11-25 Tasks 照常可用。
+> - **侧栏槽位会话自动清理**：任务结束后自动删除多余的空闲槽位会话，并提供 `prune-convs` 手动清理命令。
+> - **槽位初始化防卡死**：预建槽位遇到「备份上限」提示时自动跳过，卡住的槽位不会被拿去派活。
+>
+> 上游的修复会定期合并进来（`git fetch upstream && git merge upstream/main`）。问题与建议请提到本仓库的 Issues。
+
 > [!IMPORTANT]
 > **平台限制**：核心功能强依赖 Google 官方 macOS 客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac，暂不支持 Windows（Windows 用户可参考基于 Gemini 网页端的方案，如 [GemLatch](https://github.com/DicSeek/gemlatch)）。可选的 [Colab GPU 扩展](./docs/colab-mcp.md) 不依赖 `Gemini.app`，可在 Intel Mac / Linux 单独使用。
 
@@ -74,7 +82,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 需要 **Apple Silicon Mac + macOS 15+**、已登录且开通**任务（Task）模式**的 `/Applications/Gemini.app`，建议安装 Xcode CLI Tools（`xcode-select --install`）以本机编译免 Gatekeeper 拦截。
 
 ```bash
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/sunfuze/geminidock.git
 cd geminidock
 bash install.sh --add-path
 ```

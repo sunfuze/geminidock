@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/hejingzhouai/geminidock">
+<a href="https://github.com/sunfuze/geminidock">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo.svg" />
@@ -51,6 +51,14 @@
 
 **GeminiDock (`v1.4.0`)** is an MIT-licensed local subagent bridge for **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, and **OpenClaw**. It never intercepts traffic, extracts cookies/tokens, or proxies third-party APIs — it strictly uses macOS Accessibility APIs (`AXUIElement`) with a pre-warmed **reusable conversation pool** to delegate coding, unit tests, documentation, and repo research to your locally signed-in `/Applications/Gemini.app` and collect `<project>/.gemini-task/<id>/result.md` without stealing focus or touching your clipboard.
 
+> [!NOTE]
+> **About this repository**: this is a fork of [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock), maintained independently at [sunfuze/geminidock](https://github.com/sunfuze/geminidock). Changes are not sent upstream as PRs. On top of upstream it adds:
+> - **MCP 2026-07-28 and the Tasks extension**: newer clients such as Claude Code run `dispatch` / `followup` as background tasks and get the result back when they finish. The legacy `initialize` handshake and 2025-11-25 tasks still work.
+> - **Automatic cleanup of sidebar slot conversations**: excess idle slot conversations are deleted after a task ends, plus a `prune-convs` command for manual cleanup.
+> - **Slot init no longer gets stuck**: `prepare-pool` skips the backup-limit prompt, and a stuck slot is never used for dispatch.
+>
+> Upstream fixes are merged in regularly (`git fetch upstream && git merge upstream/main`). Please file issues in this repository.
+
 > [!IMPORTANT]
 > **Platform Requirements**: Because Google's official `/Applications/Gemini.app` is `arm64`-only on macOS 15+, the core bridge **requires Apple Silicon (M1–M4+) and macOS 15 (Sequoia)+**. Intel Macs and Windows are not supported for `Gemini.app` dispatch (Windows users can look at Gemini Web workflows like [GemLatch](https://github.com/DicSeek/gemlatch)). The optional [Colab GPU extension](./docs/colab-mcp.md) does not require `Gemini.app` and works on Intel Macs and Linux as well.
 
@@ -71,7 +79,7 @@
 
 ```bash
 # 1. Clone and install (Apple Silicon + macOS 15+, builds Swift AX helper locally)
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/sunfuze/geminidock.git
 cd geminidock
 bash install.sh --add-path
 

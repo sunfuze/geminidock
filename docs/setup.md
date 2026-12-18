@@ -22,7 +22,7 @@
 ## 2. 安装核心程序
 
 ```bash
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/sunfuze/geminidock.git
 cd geminidock
 bash install.sh --add-path
 ```
