@@ -1,5 +1,6 @@
 import Cocoa
 import ApplicationServices
+import Darwin
 import Foundation
 
 // MARK: - Exit codes
@@ -52,7 +53,7 @@ let kSidebarMaxScrollSteps = 25 // 依据: 侧栏滚动查找最大步数上限,
 let kSidebarScrollSettleUs: UInt32 = 150_000 // 依据: 调整 AXVerticalScrollBar 后等待 SwiftUI 懒加载列表渲染新行的时间(150ms); 未验证: 高负载下是否需加长
 let kSidebarScrollRestoreUs: UInt32 = 100_000 // 依据: 还原侧栏滚动位置后等待 AXValue 稳定再读回确认的时间(100ms); 未验证: 高负载下是否需加长
 let kRenameMenuAppearTimeoutSec: Double = 2.0 // 依据: 侧栏会话打开菜单等待 AXMenu 出现上限，避免无菜单时拖慢派发
-let kRenameFieldAppearTimeoutSec: Double = 2.0 // 依据: 点击重命名菜单项后等待标题输入框(AXTextField)出现上限
+let kRenameFieldAppearTimeoutSec: Double = 4.5 // 依据: 点击重命名菜单项后等待标题输入框(AXTextField)出现上限，兼容刚派发消息渲染高峰
 let kRenameConfirmWaitSec: Double = 1.5 // 依据: 提交新标题后等待输入框收起与侧栏标题刷新上限
 let kRenameMenuScanDepth = 16 // 依据: 扫描主窗口与侧栏内 AXMenu 的深度上限，与 listSidebarConversations 一致
 let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度上限，与 withBackgroundFolderMenu 一致
@@ -2167,7 +2168,22 @@ if cmd == "self-test-rename-fixture" {
     ))
 }
 
-let trusted = AXIsProcessTrusted()
+func checkAccessibilityTrustedForGemini() -> Bool {
+    if #available(macOS 27.3, *) {
+        // macOS 27.3 引入按应用授权（系统与 App 保护覆盖 / 辅助功能）；
+        // 仅授权 com.google.GeminiMacOS 时，全局 AXIsProcessTrusted() 会返回 false。
+        // 用 dlsym(RTLD_DEFAULT = -2, ...) 动态解析符号，避免低版本 macOS SDK（如 27.2 或 CI runner）编译失败。
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "kAXTrustedCheckOptionTargetBundleIdentifier"),
+           let keyRef = sym.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee {
+            let key = keyRef.takeUnretainedValue() as String
+            let options = [key: kGeminiBundleID] as CFDictionary
+            return AXIsProcessTrustedWithOptions(options)
+        }
+    }
+    return AXIsProcessTrusted()
+}
+
+let trusted = checkAccessibilityTrustedForGemini()
 
 if cmd == "check" {
     let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
@@ -2181,7 +2197,7 @@ if cmd == "check" {
         emitAndExit(JSONResult(
             ok: false,
             code: 10,
-            error: "缺少 macOS 辅助功能权限：请打开「系统设置 -> 隐私与安全性 -> 辅助功能」，启用当前终端/宿主应用以及 gemini-ax-helper 的权限后重试。",
+            error: "缺少 macOS 辅助功能权限：请打开「系统设置 -> 隐私与安全性 -> 辅助功能」，启用当前终端/宿主应用以及 gemini-ax-helper 的权限后重试（macOS 27.3+ 请在「辅助功能」或「系统与 App 保护覆盖」中授权，支持仅限定给 Gemini.app）。",
             trusted: false,
             gemini_running: running,
             gemini_installed: installed,
@@ -2218,7 +2234,7 @@ if !trusted {
     emitAndExit(JSONResult(
         ok: false,
         code: 10,
-        error: "缺少 macOS 辅助功能权限：请打开「系统设置 -> 隐私与安全性 -> 辅助功能」，允许当前终端或调用程序控制电脑后重试。",
+        error: "缺少 macOS 辅助功能权限：请打开「系统设置 -> 隐私与安全性 -> 辅助功能」，允许当前终端或调用程序控制电脑后重试（macOS 27.3+ 请在「辅助功能」或「系统与 App 保护覆盖」中授权，支持仅限定给 Gemini.app）。",
         trusted: false
     ))
 }
@@ -3396,7 +3412,25 @@ if cmd == "rename-conv" || cmd == "delete-conv" {
     guard let app = getGeminiApp() else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法重命名会话", conv_id: convId, renamed: false))
     }
+    if app.isHidden {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 14,
+            error: "Gemini.app 当前处于最小化或隐藏状态，跳过重命名以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默重命名）",
+            conv_id: convId,
+            renamed: false
+        ))
+    }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    if let mwPre = getMainWindow(axApp), axBool(mwPre, kAXMinimizedAttribute) == true {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 14,
+            error: "Gemini.app 当前处于最小化或隐藏状态，跳过重命名以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默重命名）",
+            conv_id: convId,
+            renamed: false
+        ))
+    }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法重命名会话", conv_id: convId, renamed: false))
     }
@@ -3677,21 +3711,54 @@ if cmd == "rename-conv" || cmd == "delete-conv" {
         ))
     }
 
+    func findRenameSheetOrDialog() -> AXUIElement? {
+        if let mw = getMainWindow(axApp),
+           let sheet = axFind(mw, maxDepth: kRenameMenuScanDepth, pred: {
+               let r = axString($0, kAXRoleAttribute)
+               return r == "AXSheet" || r == "AXDialog" || r == "AXPopover"
+           }) {
+            return sheet
+        }
+        for win in (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []) {
+            let sub = axString(win, kAXSubroleAttribute)
+            let role = axString(win, kAXRoleAttribute)
+            if sub == "AXDialog" || sub == "AXSystemDialog" || role == "AXSheet" || role == "AXDialog" {
+                return win
+            }
+        }
+        return nil
+    }
+
+    func dismissRenameDialogIfPresent() {
+        guard let sheet = findRenameSheetOrDialog() else { return }
+        if let cancelBtn = axFind(sheet, maxDepth: kRenameMenuScanDepth, pred: {
+            guard axString($0, kAXRoleAttribute) == "AXButton" else { return false }
+            let id = axString($0, "AXIdentifier").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let t = axString($0, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let d = axString($0, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if id == "tab_stop_取消" || id == "tab_stop_cancel" { return true }
+            return t == "取消" || t == "cancel" || d == "取消" || d == "cancel"
+        }) {
+            _ = axPress(cancelBtn)
+            return
+        }
+        _ = axCancel(sheet)
+    }
+
     var renameContainer: AXUIElement? = nil
     var renameField: AXUIElement? = nil
     _ = waitUntil(timeoutSec: kRenameFieldAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
-        guard let mw = getMainWindow(axApp) else { return false }
-        if let sheet = axFind(mw, maxDepth: kRenameMenuItemDepth, pred: {
-            let r = axString($0, kAXRoleAttribute)
-            return r == "AXSheet" || r == "AXDialog" || r == "AXPopover"
-        }), let tf = axFind(sheet, maxDepth: kRenameMenuItemDepth, pred: {
-            axString($0, kAXRoleAttribute) == "AXTextField"
-        }) {
+        if let sheet = findRenameSheetOrDialog(),
+           let tf = axFind(sheet, maxDepth: kRenameMenuScanDepth, pred: {
+               let r = axString($0, kAXRoleAttribute)
+               return r == "AXTextField" || r == "AXTextArea"
+           }) {
             renameContainer = sheet
             renameField = tf
             return true
         }
-        if let area = findSidebarScrollArea(mw),
+        if let mw = getMainWindow(axApp),
+           let area = findSidebarScrollArea(mw),
            let tf = axFind(area, maxDepth: kRenameMenuScanDepth, pred: {
                axString($0, kAXRoleAttribute) == "AXTextField"
            }) {
@@ -3703,10 +3770,11 @@ if cmd == "rename-conv" || cmd == "delete-conv" {
     }
 
     guard let tf = renameField else {
+        dismissRenameDialogIfPresent()
         finishRename(JSONResult(
             ok: false,
             code: 14,
-            error: "点击重命名后未找到标题输入框(AXTextField)",
+            error: "点击重命名后未找到标题输入框(AXTextField)，已自动尝试关闭残留弹窗",
             conv_id: convId,
             conv_found: true,
             renamed: false
@@ -3715,6 +3783,7 @@ if cmd == "rename-conv" || cmd == "delete-conv" {
 
     let setErr = AXUIElementSetAttributeValue(tf, kAXValueAttribute as CFString, newTitle as CFTypeRef)
     if setErr != .success {
+        dismissRenameDialogIfPresent()
         finishRename(JSONResult(
             ok: false,
             code: 14,
@@ -3728,7 +3797,7 @@ if cmd == "rename-conv" || cmd == "delete-conv" {
 
     var confirmed = false
     if let container = renameContainer,
-       let confirmBtn = axFind(container, maxDepth: kRenameMenuItemDepth, pred: {
+       let confirmBtn = axFind(container, maxDepth: kRenameMenuScanDepth, pred: {
            guard axString($0, kAXRoleAttribute) == "AXButton" else { return false }
            return isRenameConfirmButton(
                id: axString($0, "AXIdentifier"),
@@ -3747,6 +3816,7 @@ if cmd == "rename-conv" || cmd == "delete-conv" {
         }
     }
     guard confirmed else {
+        dismissRenameDialogIfPresent()
         finishRename(JSONResult(
             ok: false,
             code: 14,
