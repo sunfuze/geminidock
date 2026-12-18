@@ -40,8 +40,13 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
    ```
    MCP 下可调 `status(task_id="<task_id>")` 直接拿到结构化状态与最新 `result.md`。
 
+4. **Gemini 在等确认时**（`status` 返回 `pending_confirmation`，例如「Allow access to mod?」）：
+   把问题原文和涉及的目录告诉用户，按用户的决定调用 `respond(task_id, choice)`，`choice` 取 `allow` 或 `deny`。不要替用户做决定。
+   用户想以后都自动放行这个目录时，请用户自己执行 `gemini-app-run respond --task-id <任务ID> --choice always`；`respond` 工具不接受 `always`。
+   宿主若已在界面里弹出这个问题（如 Claude Code 的 MCP 任务确认），由用户在那里回答，不用再调 `respond`。
+
 ## 常见退出码处理
 - `0`：成功完成，读 stdout 返回的 `result.md`。
 - `10`：缺少 macOS 辅助功能权限，提示用户到「系统设置 → 隐私与安全性 → 辅助功能」勾选终端和 `gemini-ax-helper`。
 - `13`：目录未关联到 Gemini App 或暂无可用会话槽位，先跑 `gemini-app-run prepare-pool --dir <已连父目录> --count 2` 或引导用户在 App 里关联父目录。
-- `16` / `17` / `124`：对话未写完 `DONE` / 等人工确认超时 / 总超时，可先读已生成的 `result.md` 看做到哪，再用 `--conv-id` 追问续跑。
+- `16` / `17` / `124`：对话未写完 `DONE` / 等人工确认超时（转交的确认 30 分钟没人回答）/ 总超时，可先读已生成的 `result.md` 看做到哪，再用 `--conv-id` 追问续跑。

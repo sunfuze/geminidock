@@ -56,6 +56,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 > - **MCP 2026-07-28 协议与 Tasks 扩展**：Claude Code 等新版客户端调用 `dispatch` / `followup` 时会立即转为后台任务，完成后自动取回结果；旧版 `initialize` 握手与 2025-11-25 Tasks 照常可用。
 > - **侧栏槽位会话自动清理**：任务结束后自动删除多余的空闲槽位会话，并提供 `prune-convs` 手动清理命令。
 > - **槽位初始化防卡死**：预建槽位遇到「备份上限」提示时自动跳过，卡住的槽位不会被拿去派活。
+> - **Gemini 确认转交**：Gemini 在任务里请求访问目录等确认时，转交给你在 Claude Code 等宿主里回答；目录访问选「始终允许」后，以后自动放行。
 >
 > 上游的修复会定期合并进来（`git fetch upstream && git merge upstream/main`）。问题与建议请提到本仓库的 Issues。
 
@@ -165,6 +166,8 @@ geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
 geminidock status --all
 geminidock pool-status
 geminidock prune-convs          # 预览并清理侧栏里多余的槽位会话（加 --yes --ids 才删除）
+geminidock respond --task-id <任务ID> --choice allow   # 回答 Gemini 正在等的确认（always 表示以后自动放行该目录）
+geminidock approvals           # 查看「始终允许」的目录；add / revoke <目录> 添加或撤销
 geminidock resolve-mount --dir ~/projects/my-app
 geminidock check
 ```
@@ -258,6 +261,7 @@ bash install.sh && bash scripts/doctor.sh
 | **侧栏有「初始化后台复用会话」一直转圈或显示「需要注意」** | Gemini 在每次任务前会备份关联的文件夹。挂载目录太大（如整个 `~` 或 `~/Workspace`）时会弹出「备份上限 / 不备份继续」卡片，初始化消息停在那里等人点「继续」 | 新版 `prepare-pool` 会自动点一次「继续」；仍未空闲的槽位会被标记为不可复用。已卡住的会话：在 Gemini.app 里打开它点「继续」或停止，或跑 `geminidock dismiss-backup-prompt`。根本办法是关联更小的项目父目录（如 `~/Workspace/oss`），不要关联整个家目录 |
 | **`prepare-pool` 报「文件夹菜单为空」或建不了新槽位** | Gemini.app 主窗口未唤醒，或界面被卡住的会话、更新提示（Update available）占着 | 切到 Gemini.app 点一下输入框或「文件夹」按钮后重试；有更新就先更新并重启 Gemini.app。可用 `geminidock pool-status` 查看已有空闲槽位，避免重复预建 |
 | **Gemini.app 弹出「Task settings / 任务设置」窗口** | GeminiDock 不会打开这个窗口。它通常来自点了备份上限卡片里的设置链接（`gemini://settings/tasks`），或宿主 Agent 自行操作了 Gemini 界面 | 用窗口左上角关闭按钮或 `⌘W` 关掉，**不要让 Agent 去点窗口里的按钮**，以免误改备份、保持唤醒或关联文件夹等设置。之后用 `geminidock check` 核对「已连接目录数」是否变化 |
+| **Gemini 弹出「Allow access to …?」等确认，任务卡住** | Gemini 要访问工作区以外的目录，或需要人确认操作 | runner 会把问题转交出来：Claude Code 里会直接弹出选择；其他宿主里 `status` 返回 `pending_confirmation`，由 Agent 问你后调用 `respond`；命令行用 `geminidock respond --task-id <ID> --choice allow\|always\|deny`。目录访问选 `always` 后，以后同一目录自动放行（`geminidock approvals` 查看和撤销）。凭据目录和整个家目录永远不会自动放行 |
 | **侧栏堆满槽位会话** | 每个用过的槽位保留 2 小时用于追问，期间新任务只能另建槽位 | 任务结束后会自动删除超过每目录 3 个的旧空闲槽位（`GEMINI_APP_RUN_AUTO_DELETE_CONVS=0` 可关闭）。手动清理：`geminidock prune-convs` 预览，再执行它打印的 `--yes --ids …` 命令 |
 
 ---
