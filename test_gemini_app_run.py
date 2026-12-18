@@ -500,6 +500,16 @@ if cmd == "stop-conv":
     }, ensure_ascii=False))
     sys.exit(0)
 
+if cmd == "delete-conv":
+    cid = arg_val("--conv-id")
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"cmd": "delete-conv", "conv_id": cid, "t": time.time()}, ensure_ascii=False) + "\n")
+    if os.environ.get("FAKE_DELETE_FAIL") == "1":
+        print(json.dumps({"ok": False, "code": 14, "error": "未能打开侧边栏会话菜单", "conv_id": cid, "conv_found": True, "deleted": False}, ensure_ascii=False))
+        sys.exit(14)
+    print(json.dumps({"ok": True, "code": 0, "message": "已删除会话", "conv_id": cid, "conv_found": True, "deleted": True}, ensure_ascii=False))
+    sys.exit(0)
+
 if cmd == "rename-conv":
     cid = arg_val("--conv-id")
     title = arg_val("--title")
@@ -2405,6 +2415,84 @@ function run(argv) {
         self.assertEqual(sorted(a_busy), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
         self.assertEqual(len(b_idle), 3, b_idle)
         self.assertEqual(sorted(b_idle), ["sidebar.conversation.c_b_idle_03", "sidebar.conversation.c_b_idle_04", "sidebar.conversation.c_b_idle_05"])
+        # 摘出的会话进入 retired 队列，任务结束时最多删 AUTO_DELETE_MAX_PER_RUN(2) 个，其余留待下次。
+        deleted = [json.loads(l)["conv_id"] for l in self.log_file.read_text(encoding="utf-8").splitlines()
+                   if json.loads(l).get("cmd") == "delete-conv"]
+        self.assertEqual(len(deleted), 2, deleted)
+        retired = json.loads(pool_file.read_text(encoding="utf-8")).get("retired", {})
+        self.assertEqual(len(retired), 7 + 3 - 2, sorted(retired))
+        self.assertFalse(set(deleted) & set(retired))
+        self.assertFalse(set(deleted) & set(pool_after))
+
+    def _idle_pool(self, mount, n, outcome="done"):
+        return {
+            f"sidebar.conversation.c_p_{i:02d}": {
+                "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1,
+                "last_used_ts": 100.0 + i, "last_done": outcome == "done", "last_outcome": outcome,
+            }
+            for i in range(n)
+        }
+
+    def _deleted_ids(self):
+        if not self.log_file.exists():
+            return []
+        return [json.loads(l)["conv_id"] for l in self.log_file.read_text(encoding="utf-8").splitlines()
+                if json.loads(l).get("cmd") == "delete-conv"]
+
+    def test_prune_convs_preview_then_confirm_only_listed_ids(self):
+        """prune-convs 默认只预览；--yes 必须带 --ids，且只删除其中仍超额的会话；needs_attention 不删。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount = str(self.parent_a.resolve())
+        convs = self._idle_pool(mount, 5)
+        convs["sidebar.conversation.c_attn"] = dict(convs["sidebar.conversation.c_p_00"], last_outcome="needs_attention", last_done=False)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({"conversations": convs}), encoding="utf-8")
+        env = self._base_env(connected=[self.parent_a])
+        run = lambda *a: subprocess.run([str(CLI_BIN), "prune-convs", *a], env=env, capture_output=True, text=True)
+
+        p = run()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("c_p_00", p.stdout)
+        self.assertIn("c_p_01", p.stdout)
+        self.assertNotIn("c_attn", p.stdout)
+        self.assertEqual(self._deleted_ids(), [])
+        self.assertEqual(run("--yes").returncode, 2)
+
+        # 只确认 c_p_00 和一个不超额的 c_p_04：只删 c_p_00。
+        p = run("--yes", "--ids", "sidebar.conversation.c_p_00,sidebar.conversation.c_p_04")
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertEqual(self._deleted_ids(), ["sidebar.conversation.c_p_00"])
+        after = json.loads(pool_file.read_text(encoding="utf-8"))
+        self.assertNotIn("sidebar.conversation.c_p_00", after["conversations"])
+        # c_p_01 本就超额：手动命令不删它，只由自动策略排进待删队列。
+        self.assertNotIn("sidebar.conversation.c_p_00", after.get("retired", {}))
+        self.assertNotIn("sidebar.conversation.c_attn", after.get("retired", {}))
+
+    def test_prune_never_deletes_needs_attention_and_respects_opt_out(self):
+        """needs_attention 只摘出池子不删；GEMINI_APP_RUN_AUTO_DELETE_CONVS=0 时一律不删。"""
+        sys.path.insert(0, str(WORK_DIR))
+        loader = importlib.machinery.SourceFileLoader("gar_prune", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mount = str(self.parent_a.resolve())
+        pool = {"conversations": self._idle_pool(mount, 5, outcome="needs_attention")}
+        self.assertEqual(mod.prune_idle_pool_entries(pool, 3), 2)
+        self.assertNotIn("retired", pool)
+        old = os.environ.get("GEMINI_APP_RUN_AUTO_DELETE_CONVS")
+        os.environ["GEMINI_APP_RUN_AUTO_DELETE_CONVS"] = "0"
+        try:
+            pool = {"conversations": self._idle_pool(mount, 5)}
+            self.assertEqual(mod.prune_idle_pool_entries(pool, 3), 2)
+            self.assertNotIn("retired", pool)
+        finally:
+            if old is None:
+                os.environ.pop("GEMINI_APP_RUN_AUTO_DELETE_CONVS", None)
+            else:
+                os.environ["GEMINI_APP_RUN_AUTO_DELETE_CONVS"] = old
+        pool = {"conversations": self._idle_pool(mount, 5)}
+        self.assertEqual(mod.prune_idle_pool_entries(pool, 3), 2)
+        self.assertEqual(sorted(pool["retired"]), ["sidebar.conversation.c_p_00", "sidebar.conversation.c_p_01"])
 
     def test_dispatch_calls_rename_conv_and_reuse_renames_again(self):
         """派发拿到 conv_id 后调 rename-conv 改名，复用对话时同样改成新名字，且标题不超过 28 字。"""

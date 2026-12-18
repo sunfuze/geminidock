@@ -7,6 +7,7 @@ gemini-app-run: 把本机 /Applications/Gemini.app 任务模式当作纯后台 C
   gemini-app-run prepare-pool --dir <父目录> [--count N]
   gemini-app-run pool-status
   gemini-app-run pool-free --dir <项目文件夹> [--json]
+  gemini-app-run prune-convs [--keep N] [--yes --ids <会话ID,...>]
   gemini-app-run setup-roots [父目录 ...]
   gemini-app-run connect-folder --dir <父目录>
   gemini-app-run resolve-mount --dir <项目文件夹> [--json]
@@ -183,10 +184,16 @@ LOCK_TICKET_GRACE_SEC = 0.5
 LOCK_BUSY_ALERT_SEC = 300.0
 # 依据: 允许单元测试通过环境变量调低连续锁忙告警阈值，防止 0 或负数误触发
 MIN_LOCK_BUSY_ALERT_SEC = 0.2
-# 依据: 任务书约定每个挂载目录最多保留 3 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏），防止池膨胀拖慢派发
+# 依据: 每个挂载目录最多保留 3 个空闲对话，多余条目从 conv_pool.json 摘除并在 Gemini 侧栏删除（GEMINI_APP_RUN_AUTO_DELETE_CONVS=0 时只摘除），防止池与侧栏膨胀
 MAX_IDLE_CONVS_PER_MOUNT = 3
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
+# 依据: 实测删除一个侧栏会话约 2-4s（开菜单+删除+侧栏刷新），每次释放租约最多顺手删 2 个，避免拖慢 runner 退出
+AUTO_DELETE_MAX_PER_RUN = 2
+# 依据: delete-conv 单次 helper 调用上限（菜单两轮打开 + 删除后等待侧栏刷新）
+DELETE_HELPER_TIMEOUT_SEC = 30.0
+# 依据: 同一会话连续删除失败 3 次即放弃，避免每次派活都卡在删不掉的会话上
+DELETE_MAX_ATTEMPTS = 3
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
 HELPER_METRICS_MAX_LINES = 200
 # 依据: 超过 200 条时截断保留最新 100 条，避免每次写入都重写文件
@@ -1511,12 +1518,24 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     return False, err
 
 
-def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
-    """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）；活跃 busy 与保留期内对话不动。"""
+def auto_delete_convs_enabled() -> bool:
+    return os.environ.get("GEMINI_APP_RUN_AUTO_DELETE_CONVS", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+# needs_attention 的会话可能还在等人确认，只摘出复用池，不从侧栏删除。
+NEVER_DELETE_OUTCOMES = ("needs_attention", "running")
+
+
+def conv_deletable(entry: dict) -> bool:
+    return isinstance(entry, dict) and str(entry.get("last_outcome") or "") not in NEVER_DELETE_OUTCOMES
+
+
+def select_excess_idle_convs(pool: dict, max_idle_per_mount: int | None = None) -> list[str]:
+    """返回每个挂载目录超出 K 个空闲对话上限的会话 ID；活跃 busy 与保留期内对话不算在内。"""
     limit = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
     convs = pool.get("conversations")
     if not isinstance(convs, dict) or len(convs) <= limit:
-        return 0
+        return []
     now = time.time()
     by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
     for cid, entry in list(convs.items()):
@@ -1541,16 +1560,85 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
             int(entry.get("turns") or 0),
             cid,
         ))
-    pruned = 0
+    excess: list[str] = []
     for entries in by_mount.values():
         if len(entries) <= limit:
             continue
         entries.sort()
-        for _health_rank, _neg_ts, _turns, cid in entries[limit:]:
+        excess.extend(cid for _health_rank, _neg_ts, _turns, cid in entries[limit:])
+    return excess
+
+
+def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
+    """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除并登记到 retired，
+    由 delete_retired_convs 稍后在 Gemini 侧栏里删除（关闭自动删除时只摘除、不碰侧边栏）。"""
+    convs = pool.get("conversations")
+    excess = select_excess_idle_convs(pool, max_idle_per_mount)
+    if not excess or not isinstance(convs, dict):
+        return 0
+    retired = pool.get("retired") if isinstance(pool.get("retired"), dict) else {}
+    for cid in excess:
+        entry = convs.pop(cid, None)
+        if auto_delete_convs_enabled() and conv_deletable(entry):
+            retired.setdefault(cid, {"mount_dir": entry.get("mount_dir", ""), "since": time.time(), "attempts": 0})
+    if retired:
+        pool["retired"] = retired
+    return len(excess)
+
+
+def delete_retired_convs(max_count: int | None = AUTO_DELETE_MAX_PER_RUN, dry_run: bool = False) -> tuple[list[str], list[str]]:
+    """在 dispatch 锁内逐个删除 retired 里的侧栏会话，返回 (已删除, 仍待删)。
+
+    只删 GeminiDock 自己登记过、已摘出复用池的会话；若某会话又被重新登记进池子则跳过并移出待删列表。
+    """
+    pool = load_pool()
+    if dry_run or not isinstance(pool.get("retired"), dict) or not pool["retired"]:
+        pending = list((pool.get("retired") or {}).keys()) if isinstance(pool.get("retired"), dict) else []
+        return [], pending
+    deleted: list[str] = []
+    with fair_lock("delete-convs", LOCK_PRIORITY_LOW):
+        pool = load_pool()
+        retired = pool.get("retired") if isinstance(pool.get("retired"), dict) else {}
+        convs = pool.get("conversations", {})
+        for cid in list(retired.keys()):
             if cid in convs:
-                del convs[cid]
-                pruned += 1
-    return pruned
+                del retired[cid]
+                continue
+            if max_count is not None and len(deleted) >= max_count:
+                break
+            code, resp = run_helper_json(["delete-conv", "--conv-id", cid], timeout_sec=DELETE_HELPER_TIMEOUT_SEC)
+            if code == 0 and resp.get("deleted"):
+                deleted.append(cid)
+                del retired[cid]
+            elif resp.get("conv_found") is False:
+                # 侧栏已找不到（已被手动删掉或从未落盘），视为完成。
+                del retired[cid]
+            elif code == 11:
+                # Gemini.app 未运行或主窗口不可读：保留到下次，不计失败次数。
+                break
+            else:
+                info = retired[cid] if isinstance(retired[cid], dict) else {}
+                info["attempts"] = int(info.get("attempts") or 0) + 1
+                info["last_error"] = str(resp.get("error") or f"exit {code}")[:200]
+                retired[cid] = info
+                if info["attempts"] >= DELETE_MAX_ATTEMPTS:
+                    eprint(f"[gemini-app-run] 警告：删除会话 {cid} 连续失败 {info['attempts']} 次，放弃（{info['last_error']}）")
+                    del retired[cid]
+        pool["retired"] = retired
+        save_pool(pool)
+    return deleted, list(pool["retired"].keys())
+
+
+def delete_retired_convs_best_effort() -> None:
+    if not auto_delete_convs_enabled():
+        return
+    try:
+        deleted, _pending = delete_retired_convs()
+    except Exception as exc:  # 清理失败绝不影响任务结果
+        eprint(f"[gemini-app-run] 警告：自动删除多余会话失败（{exc}），不影响任务。")
+        return
+    if deleted:
+        eprint(f"[gemini-app-run] 已从 Gemini 侧栏删除 {len(deleted)} 个多余的空闲槽位会话。")
 
 
 def save_pool(pool: dict):
@@ -1727,6 +1815,9 @@ def release_pool_lease(
                 save_pool(pool)
     except OSError:
         pass
+    # 被信号中断时尽快退出，不做界面清理。
+    if last_outcome != "cancelled":
+        delete_retired_convs_best_effort()
 
 
 def dispatch_new_conversation_locked(
@@ -2244,6 +2335,53 @@ def wait_prepared_slot_idle(cid: str, max_wait_sec: float = 15.0) -> bool:
             return True
         time.sleep(0.5)
     return False
+
+
+def cmd_prune_convs(args) -> int:
+    """列出（默认）或删除（--yes）GeminiDock 登记过的多余空闲槽位会话。"""
+    keep = args.keep if args.keep is not None else get_max_idle_convs_per_mount()
+    confirmed_ids = {x.strip() for x in (args.ids or "").split(",") if x.strip()}
+    if args.yes and not confirmed_ids:
+        eprint("错误：--yes 需要配合 --ids <会话ID,...>，请先不加 --yes 预览，再复制预览给出的确认命令。")
+        return 2
+    with fair_lock("prune-convs", LOCK_PRIORITY_LOW):
+        pool = load_pool()
+        convs = pool.get("conversations", {})
+        excess = [cid for cid in select_excess_idle_convs(pool, keep) if conv_deletable(convs.get(cid, {}))]
+        if args.yes:
+            # 只删预览时确认过、且此刻仍符合条件的会话，避免池子状态变化后误删。
+            excess = [cid for cid in excess if cid in confirmed_ids]
+        retired = pool.get("retired") if isinstance(pool.get("retired"), dict) else {}
+        rows = [(cid, convs.get(cid, {})) for cid in excess] + [
+            (cid, info) for cid, info in retired.items() if cid not in excess and (not args.yes or cid in confirmed_ids)
+        ]
+        if args.yes:
+            for cid in excess:
+                entry = convs.pop(cid, {})
+                retired.setdefault(cid, {"mount_dir": entry.get("mount_dir", ""), "since": time.time(), "attempts": 0})
+            pool["retired"] = retired
+            tmp = POOL_FILE.with_suffix(".tmp")
+            ensure_state_dirs()
+            tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(POOL_FILE)
+    if not rows:
+        print(f"没有需要删除的槽位会话（每个挂载目录保留 {keep} 个空闲，忙碌与 {fmt_duration(get_reserve_sec())} 追问保留期内的不算）。")
+        return 0
+    now = time.time()
+    print(f"{'将删除' if args.yes else '可删除'} {len(rows)} 个槽位会话（每个挂载目录保留 {keep} 个空闲）：")
+    for cid, e in rows:
+        used = float(e.get("last_used_ts") or e.get("since") or 0.0)
+        ago = f"{(now - used) / 60:.0f} 分钟前" if used else "未知"
+        print(f"  - {cid} | 挂载={e.get('mount_dir', '')} | 上次使用={ago} | 结果={e.get('last_outcome') or '-'}")
+    if not args.yes:
+        keep_flag = f" --keep {keep}" if args.keep is not None else ""
+        print("这是预览，没有删除任何会话。任务结果仍保留在各项目的 .gemini-task/*/result.md。确认删除请执行：")
+        print(f"  gemini-app-run prune-convs{keep_flag} --yes --ids {','.join(cid for cid, _ in rows)}")
+        return 0
+    deleted, pending = delete_retired_convs(max_count=None)
+    pending = [cid for cid in pending if cid in confirmed_ids]
+    print(f"已删除 {len(deleted)} 个，未删成 {len(pending)} 个" + ("（下次任务结束时会自动重试）。" if pending else "。"))
+    return 0 if not pending else 14
 
 
 def cmd_prepare_pool(args) -> int:
@@ -3440,8 +3578,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "prune-convs", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / prune-convs / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -3454,6 +3592,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--line", help="派活所属线名（未显式传 --conv-title 时可自动拼标题）")
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
+    p.add_argument("--keep", type=int, default=None, help="配合 prune-convs 使用，每个挂载目录保留的空闲槽位数（默认 3）")
+    p.add_argument("--yes", action="store_true", help="配合 prune-convs 使用，确认删除（默认只预览）；必须同时给 --ids")
+    p.add_argument("--ids", default="", help="配合 prune-convs --yes 使用，逗号分隔的会话 ID，只删除其中仍符合条件的")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
@@ -3486,6 +3627,8 @@ def main() -> int:
         return cmd_pool_status(args)
     if args.command == "pool-free":
         return cmd_pool_free(args)
+    if args.command == "prune-convs":
+        return cmd_prune_convs(args)
     if args.command == "dismiss-backup-prompt":
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":

@@ -57,6 +57,7 @@ let kRenameConfirmWaitSec: Double = 1.5 // 依据: 提交新标题后等待输�
 let kRenameMenuScanDepth = 16 // 依据: 扫描主窗口与侧栏内 AXMenu 的深度上限，与 listSidebarConversations 一致
 let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度上限，与 withBackgroundFolderMenu 一致
 let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找行容器与更多按钮的最大层数
+let kDeleteGoneWaitSec: Double = 8.0 // 依据: 实测删除后侧栏切换与刷新约 2-4s，留一倍余量
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
 
 struct JSONResult: Codable {
@@ -99,6 +100,8 @@ struct JSONResult: Codable {
     var stopped: Bool?
     var tool_allowed: String?
     var renamed: Bool?
+    var deleted: Bool?
+    var menu_items: [String]?
     var conv_title: String?
     var model_tier: String?
     var model_readable: Bool?
@@ -1910,7 +1913,7 @@ guard let cmd = args.first else {
     emitAndExit(JSONResult(
         ok: false,
         code: 2,
-        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv|delete-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
     ))
 }
 
@@ -2065,6 +2068,17 @@ func isRenameMenuItem(title: String, desc: String) -> Bool {
     let dl = d.lowercased()
     return t == "重命名" || d == "重命名" || tl == "rename" || dl == "rename" ||
            t.contains("重命名") || d.contains("重命名") || tl.contains("rename") || dl.contains("rename")
+}
+
+func isDeleteMenuItem(title: String, desc: String) -> Bool {
+    let vals = [title, desc].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    return vals.contains { $0 == "删除" || $0 == "delete" || $0 == "删除对话" || $0 == "删除会话" || $0 == "delete chat" || $0 == "delete conversation" }
+}
+
+func isDeleteConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
+    if enabled == false { return false }
+    let vals = [id, title, desc].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    return vals.contains { $0 == "删除" || $0 == "delete" || $0 == "确认删除" || $0 == "delete chat" || $0 == "delete conversation" }
 }
 
 func isRenameConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
@@ -3352,12 +3366,17 @@ if cmd == "stop-conv" || cmd == "click-stop" {
     ))
 }
 
-if cmd == "rename-conv" {
+if cmd == "rename-conv" || cmd == "delete-conv" {
+    let isDelete = cmd == "delete-conv"
+    var probeOnly = false
     var convId = ""
     var newTitle = ""
     var i = 1
     while i < args.count {
-        if args[i] == "--conv-id", i + 1 < args.count {
+        if args[i] == "--probe" {
+            probeOnly = true
+            i += 1
+        } else if args[i] == "--conv-id", i + 1 < args.count {
             convId = args[i + 1]
             i += 2
         } else if args[i] == "--title", i + 1 < args.count {
@@ -3368,7 +3387,10 @@ if cmd == "rename-conv" {
         }
     }
     newTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-    if convId.isEmpty || newTitle.isEmpty {
+    if isDelete && convId.isEmpty {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "delete-conv 需要 --conv-id 参数", deleted: false))
+    }
+    if !isDelete && (convId.isEmpty || newTitle.isEmpty) {
         emitAndExit(JSONResult(ok: false, code: 2, error: "rename-conv 需要 --conv-id 与 --title 参数", renamed: false))
     }
     guard let app = getGeminiApp() else {
@@ -3516,6 +3538,8 @@ if cmd == "rename-conv" {
     }
 
     var openedMenu: AXUIElement? = nil
+    // 实测(2026-12): 首次打开偶发未弹出菜单，第二轮同样的动作即可打开，故最多尝试两轮。
+    for _ in 0..<2 where openedMenu == nil {
     if let moreBtn = findSidebarMoreButton(btnNow) {
         _ = axPress(moreBtn)
         _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
@@ -3538,6 +3562,7 @@ if cmd == "rename-conv" {
             return openedMenu != nil
         }
     }
+    }
 
     guard let menu = openedMenu else {
         finishRename(JSONResult(
@@ -3549,6 +3574,84 @@ if cmd == "rename-conv" {
             renamed: false
         ))
     }
+    if isDelete {
+        var itemTitles: [String] = []
+        var deleteItem: AXUIElement? = nil
+        var menuItems: [AXUIElement] = []
+        axFindAll(menu, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &menuItems)
+        for it in menuItems {
+            let t = axString(it, kAXTitleAttribute)
+            let d = axString(it, kAXDescriptionAttribute)
+            itemTitles.append(t.isEmpty ? d : t)
+            if deleteItem == nil && isDeleteMenuItem(title: t, desc: d) { deleteItem = it }
+        }
+        if probeOnly {
+            _ = axCancel(menu)
+            finishRename(JSONResult(ok: true, code: 0, message: "仅探测会话菜单，未删除", conv_id: convId, conv_found: true, deleted: false, menu_items: itemTitles))
+        }
+        guard let delItem = deleteItem else {
+            _ = axCancel(menu)
+            finishRename(JSONResult(ok: false, code: 14, error: "侧边栏会话菜单未找到「删除/Delete」菜单项，已取消不盲点", conv_id: convId, conv_found: true, deleted: false, menu_items: itemTitles))
+        }
+        let pressDelErr = axPress(delItem)
+        if pressDelErr != .success {
+            _ = axCancel(menu)
+            finishRename(JSONResult(ok: false, code: 14, error: "点击删除菜单项失败（AXError \(pressDelErr.rawValue)）", conv_id: convId, conv_found: true, deleted: false))
+        }
+        func rowGone() -> Bool {
+            // 实测(2026-12): 点删除后无确认框直接删除，窗口会短暂切到 New chat，期间主窗口/侧栏可能读不到，
+            // 读不到时继续等，只有侧栏可读且确认不含该会话才算删除成功。
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(btnNow, kAXRoleAttribute as CFString, &roleRef) == .invalidUIElement {
+                guard let mw = getMainWindow(axApp) else { return false }
+                return !listSidebarConversations(mw).contains(where: { $0.id == convId })
+            }
+            guard let mw = getMainWindow(axApp) else { return false }
+            let rows = listSidebarConversations(mw)
+            return !rows.isEmpty && !rows.contains(where: { $0.id == convId })
+        }
+        func findDeleteConfirm() -> AXUIElement? {
+            var roots: [AXUIElement] = axChildren(axApp).filter { axString($0, kAXRoleAttribute) == "AXWindow" }
+            if let mw = getMainWindow(axApp) { roots.insert(mw, at: 0) }
+            for root in roots {
+                var containers: [AXUIElement] = []
+                axFindAll(root, maxDepth: kRenameMenuScanDepth, pred: {
+                    let r = axString($0, kAXRoleAttribute)
+                    let sr = axString($0, kAXSubroleAttribute)
+                    return r == "AXSheet" || r == "AXDialog" || r == "AXPopover" || sr == "AXDialog" || sr == "AXSystemDialog"
+                }, out: &containers)
+                if axString(root, kAXSubroleAttribute) == "AXDialog" { containers.append(root) }
+                for c in containers {
+                    if let b = axFind(c, maxDepth: kRenameMenuItemDepth, pred: {
+                        guard axString($0, kAXRoleAttribute) == "AXButton" else { return false }
+                        return isDeleteConfirmButton(
+                            id: axString($0, "AXIdentifier"),
+                            title: axString($0, kAXTitleAttribute),
+                            desc: axString($0, kAXDescriptionAttribute),
+                            enabled: axBool($0, kAXEnabledAttribute)
+                        )
+                    }) { return b }
+                }
+            }
+            return nil
+        }
+        var confirmPressed = false
+        _ = waitUntil(timeoutSec: kRenameFieldAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            if rowGone() { return true }
+            if let b = findDeleteConfirm(), axPress(b) == .success {
+                confirmPressed = true
+                return true
+            }
+            return false
+        }
+        let gone = waitUntil(timeoutSec: kDeleteGoneWaitSec, intervalMs: kRenamePollIntervalMs) { rowGone() }
+        if !gone {
+            dismissStaleDialogs(axApp)
+            finishRename(JSONResult(ok: false, code: 14, error: confirmPressed ? "已确认删除但侧栏仍显示该会话" : "点击删除后未找到确认按钮，会话仍在", conv_id: convId, conv_found: true, deleted: false))
+        }
+        finishRename(JSONResult(ok: true, code: 0, message: "已删除会话", conv_id: convId, conv_found: true, deleted: true))
+    }
+
     guard let renameItem = findRenameMenuItem(menu) else {
         _ = axCancel(menu)
         finishRename(JSONResult(

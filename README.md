@@ -156,6 +156,7 @@ geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
 # 状态观测、复用池与环境检查
 geminidock status --all
 geminidock pool-status
+geminidock prune-convs          # 预览并清理侧栏里多余的槽位会话（加 --yes --ids 才删除）
 geminidock resolve-mount --dir ~/projects/my-app
 geminidock check
 ```

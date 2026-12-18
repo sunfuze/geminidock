@@ -17,6 +17,8 @@ gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--m
 gemini-app-run prepare-pool --dir <父目录> [--count 2]
 gemini-app-run pool-status
 gemini-app-run pool-free --dir <项目目录> [--json]
+gemini-app-run prune-convs [--keep 3]                     # 预览可删除的多余槽位会话
+gemini-app-run prune-convs --yes --ids <会话ID,...>       # 按预览给出的 ID 删除
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
@@ -130,6 +132,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_USER_ALIAS` | 自动从 `account_config` 读取 | 强制指定 Gemini App 账号别名（如 `user2`、`user3`），覆盖自动检测 |
 | `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
+| `GEMINI_APP_RUN_AUTO_DELETE_CONVS` | `1` | 每个挂载目录空闲槽位超过 3 个（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT`）时，任务结束后在 Gemini 侧栏删除多余的旧槽位会话（每次最多 2 个）。只删 GeminiDock 登记过、已过追问保留期的空闲会话，不删 needs_attention。设为 `0` 只摘出复用池、不删会话 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
