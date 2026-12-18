@@ -183,7 +183,154 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "respond",
+        "description": (
+            "回答 Gemini 任务里正在等待的确认（status 返回的 pending_confirmation），例如是否允许 Gemini 访问某个目录。"
+            "先把问题原文告诉用户并按用户的决定回答；choice 取 pending_confirmation.options 里的 allow 或 deny（或按钮原文）。"
+            "「始终允许」会永久放行目录，只能由用户在命令行执行 gemini-app-run respond --choice always 或在宿主的确认框里选择。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "任务 ID（dispatch / status 返回的 task_id）"},
+                "choice": {"type": "string", "description": "allow / deny，或 pending_confirmation.options 里的按钮原文"},
+                "confirmation_id": {"type": "string", "description": "pending_confirmation.id，防止答到之后新出现的问题"},
+            },
+            "required": ["task_id", "choice"],
+        },
+    },
 ]
+
+# 回答文件只允许写在任务状态目录下。
+_PENDING_PUBLIC_KEYS = ("id", "kind", "title", "body", "names", "paths", "options", "asked_at")
+
+
+def _public_pending(pending: Any) -> dict:
+    if not isinstance(pending, dict):
+        return {}
+    return {k: pending[k] for k in _PENDING_PUBLIC_KEYS if k in pending}
+
+
+def _write_confirmation_answer(task_id: str, choice: str, confirmation_id: str = "", by: str = "mcp") -> tuple[bool, str, dict]:
+    meta = _find_task_by_id(task_id)
+    pending = meta.get("pending_confirmation") if isinstance(meta.get("pending_confirmation"), dict) else None
+    if not pending:
+        return False, f"任务 {task_id} 没有待回答的确认", {}
+    if confirmation_id and confirmation_id != pending.get("id"):
+        return False, f"确认 ID 不符：当前待回答的是 {pending.get('id')}「{pending.get('title')}」", pending
+    if choice not in (pending.get("options") or []):
+        return False, f"无效选项 {choice!r}，可选：{', '.join(pending.get('options') or [])}", pending
+    path = Path(str(pending.get("answer_path") or "")).resolve()
+    tasks_dir = (STATE_DIR / "tasks").resolve()
+    if path.parent != tasks_dir or not path.name.endswith(".answer.json"):
+        return False, "任务状态里的回答路径不合法", pending
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"id": pending.get("id"), "choice": choice, "by": by, "at": _timestamp()}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    return True, "", pending
+
+
+_CHOICE_LABELS = {"allow": "本次允许", "always": "始终允许（以后访问该目录自动放行）", "deny": "拒绝"}
+
+
+def _runner_meta(runner_task_id: str = "", runner_pid: int = 0) -> dict:
+    meta = _find_task_by_id(runner_task_id) if runner_task_id else {}
+    if not meta and runner_pid > 0:
+        meta = _find_task_by_pid(runner_pid)
+    return meta
+
+
+def _client_supports_elicitation(meta: dict) -> bool:
+    caps = meta.get(META_CLIENT_CAPABILITIES) if isinstance(meta, dict) else None
+    return isinstance(caps, dict) and isinstance(caps.get("elicitation"), dict)
+
+
+def _input_request_key(runner_meta: dict, pending: dict) -> str:
+    # 同一任务内 pending.id 递增，加上 runner 任务 ID 保证 key 在任务生命周期内唯一。
+    return f"{runner_meta.get('task_id') or 'task'}-{pending.get('id')}"
+
+
+def _elicitation_request(pending: dict) -> dict:
+    opts = [str(o) for o in (pending.get("options") or [])]
+    lines = [f"Gemini 请求确认：{pending.get('title')}"]
+    if pending.get("body"):
+        lines.append(str(pending["body"]))
+    paths = pending.get("paths") if isinstance(pending.get("paths"), dict) else {}
+    for name in pending.get("names") or []:
+        lines.append(f"- {name}：{paths.get(name) or '完整路径未知（尚未关联）'}")
+    return {
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": "\n".join(lines),
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "choice": {
+                        "type": "string",
+                        "title": "选择",
+                        "description": "；".join(f"{o} = {_CHOICE_LABELS.get(o, o)}" for o in opts),
+                        "enum": opts,
+                    }
+                },
+                "required": ["choice"],
+            },
+        },
+    }
+
+
+def _attach_pending_confirmation(payload: dict, runner_meta: dict, req_meta: dict) -> None:
+    """runner 在等确认时：声明了 elicitation 的客户端转成 input_required，其他客户端在 statusMessage 里说明。"""
+    if payload.get("status") != "working":
+        return
+    pending = runner_meta.get("pending_confirmation") if isinstance(runner_meta.get("pending_confirmation"), dict) else None
+    if not pending:
+        return
+    if _client_supports_elicitation(req_meta):
+        payload["status"] = "input_required"
+        payload["statusMessage"] = f"Gemini 在等确认：{pending.get('title')}"
+        payload["inputRequests"] = {_input_request_key(runner_meta, pending): _elicitation_request(pending)}
+    else:
+        payload["statusMessage"] = (
+            f"Gemini 在等确认：{pending.get('title')}。把问题告诉用户，按用户决定调用 "
+            f"respond(task_id={runner_meta.get('task_id')}, choice=...)；可选 {', '.join(pending.get('options') or [])}。"
+        )
+
+
+def _apply_input_responses(runner_meta: dict, responses: Any) -> None:
+    pending = runner_meta.get("pending_confirmation") if isinstance(runner_meta.get("pending_confirmation"), dict) else None
+    if not pending or not isinstance(responses, dict):
+        return
+    resp = responses.get(_input_request_key(runner_meta, pending))
+    if not isinstance(resp, dict):
+        return  # 未发出、已回答或已被替换的 key 按规范忽略
+    action = resp.get("action")
+    choice = ""
+    if action == "accept":
+        content = resp.get("content") if isinstance(resp.get("content"), dict) else {}
+        choice = str(content.get("choice") or next((v for v in content.values() if isinstance(v, str)), ""))
+    elif action == "decline" and "deny" in (pending.get("options") or []):
+        choice = "deny"
+    # cancel：用户选择稍后再答，保持等待。
+    if choice:
+        _write_confirmation_answer(str(runner_meta.get("task_id") or ""), choice, str(pending.get("id") or ""), by="mcp-elicitation")
+
+
+def _run_respond(task_id: str, choice: str, confirmation_id: str = "") -> dict:
+    tid = (task_id or "").strip()
+    c = (choice or "").strip()
+    if c == "always":
+        return {"isError": True, "content": [{"type": "text", "text": (
+            "「始终允许」会永久放行目录，需要用户本人确认：请让用户执行 "
+            f"`gemini-app-run respond --task-id {tid} --choice always`，或在支持 MCP 任务确认的宿主里选择。"
+            "本次只想放行可改用 choice=allow。"
+        )}]}
+    ok, err, pending = _write_confirmation_answer(tid, c, (confirmation_id or "").strip())
+    if not ok:
+        return {"isError": True, "content": [{"type": "text", "text": err}]}
+    text = f"已提交「{c}」：{pending.get('title')}。runner 下次检查会话时会点击，之后用 status(task_id) 查看进度。"
+    return {"content": [{"type": "text", "text": text}]}
 
 
 def _timestamp() -> str:
@@ -636,6 +783,15 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         }
         if meta.get("model_tier"):
             payload["model_tier"] = str(meta["model_tier"])
+        pending = _public_pending(meta.get("pending_confirmation"))
+        if pending:
+            payload["pending_confirmation"] = pending
+            payload["message"] = (
+                f"Gemini 在等确认：{pending.get('title')}。把问题告诉用户，按用户决定调用 "
+                f"respond(task_id, choice)；可选 {', '.join(pending.get('options') or [])}。"
+            )
+        if meta.get("confirmations"):
+            payload["confirmations"] = meta["confirmations"]
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [str(CLI_BIN), "status"]
@@ -702,6 +858,12 @@ def handle_request(
                 model=str(args.get("model") or ""),
                 on_proc=on_proc,
             )
+        elif name == "respond":
+            res = _run_respond(
+                str(args.get("task_id", "")),
+                str(args.get("choice", "")),
+                str(args.get("confirmation_id", "")),
+            )
         elif name == "status":
             res = _run_status(
                 bool(args.get("all", False)),
@@ -749,8 +911,11 @@ class TaskSession:
     def _active_count_locked(self) -> int:
         return sum(entry["final"] is None for entry in self.tasks.values())
 
-    def _modern_task_result(self, entry: dict[str, Any]) -> dict:
+    def _modern_task_result(self, entry: dict[str, Any], req_meta: dict | None = None) -> dict:
         payload = dict(entry["task"])
+        if payload.get("status") == "working":
+            runner = _runner_meta(str(entry.get("runner_task_id") or ""), int(entry.get("runner_pid") or 0))
+            _attach_pending_confirmation(payload, runner, req_meta or {})
         status = payload.get("status")
         final = entry.get("final") or {}
         if status == "completed" and "result" in final:
@@ -912,7 +1077,7 @@ class TaskSession:
                     self._prune_expired_locked(time.monotonic())
                     entry = self.tasks.get(tid)
                     if entry and entry.get("era") == "modern":
-                        _emit_json({**response, "result": self._modern_task_result(entry)})
+                        _emit_json({**response, "result": self._modern_task_result(entry, meta)})
                         return True
                 recovered = _load_modern_task_from_disk(tid)
                 if not recovered:
@@ -923,6 +1088,10 @@ class TaskSession:
                     payload["result"] = recovered["result"]
                 elif payload["status"] == "failed" and "error" in recovered:
                     payload["error"] = recovered["error"]
+                elif payload["status"] == "working":
+                    idx = recovered.get("index") or {}
+                    runner = _runner_meta(str(idx.get("runner_task_id") or ""), int(recovered.get("runner_pid") or 0))
+                    _attach_pending_confirmation(payload, runner, meta)
                 _emit_json({**response, "result": _modern_result(payload, result_type="complete")})
                 return True
 
@@ -930,9 +1099,15 @@ class TaskSession:
                 with self.lock:
                     entry = self.tasks.get(tid)
                     exists = bool(entry and entry.get("era") == "modern")
-                if not exists and not _load_modern_task_from_disk(tid):
+                    runner_ref = (str(entry.get("runner_task_id") or ""), int(entry.get("runner_pid") or 0)) if exists else None
+                recovered = None if exists else _load_modern_task_from_disk(tid)
+                if not exists and not recovered:
                     _emit_json({**response, "error": {"code": -32602, "message": f"Task not found: {tid}"}})
                     return True
+                if runner_ref is None:
+                    idx = recovered.get("index") or {}
+                    runner_ref = (str(idx.get("runner_task_id") or ""), int(recovered.get("runner_pid") or 0))
+                _apply_input_responses(_runner_meta(*runner_ref), params.get("inputResponses"))
                 _emit_json({**response, "result": _modern_result({})})
                 return True
 

@@ -61,6 +61,14 @@ let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXPar
 let kDeleteGoneWaitSec: Double = 8.0 // 依据: 实测删除后侧栏切换与刷新约 2-4s，留一倍余量
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
 
+struct ConfirmationCard: Codable {
+    var kind: String
+    var title: String
+    var body: String
+    var names: [String]
+    var buttons: [String]
+}
+
 struct JSONResult: Codable {
     var ok: Bool
     var code: Int
@@ -100,6 +108,8 @@ struct JSONResult: Codable {
     var press_fallback_selected: Bool?
     var stopped: Bool?
     var tool_allowed: String?
+    var confirmation: ConfirmationCard?
+    var confirmation_answered: Bool?
     var renamed: Bool?
     var deleted: Bool?
     var menu_items: [String]?
@@ -2812,6 +2822,87 @@ func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool 
     return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
 }
 
+// 实测(2026-12, Gemini 1.156): 目录访问确认卡是带描述「Allow access to .rustup, .cargo?」的 AXGroup，
+// 内含同文 AXHeading、说明 AXStaticText 与 tab_stop_Cancel / tab_stop_Allow 按钮，只显示目录名不显示完整路径。
+func folderAccessNames(_ text: String) -> [String]? {
+    let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let regex = try? NSRegularExpression(pattern: #"^Allow access to (.+?)\s*[?？]$"#, options: [.caseInsensitive]),
+          let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+          let range = Range(match.range(at: 1), in: title) else { return nil }
+    let names = String(title[range])
+        .replacingOccurrences(of: " and ", with: ",")
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    return names.isEmpty ? nil : names
+}
+
+func confirmationButtonLabel(_ el: AXUIElement) -> String {
+    let id = axString(el, kAXIdentifierAttribute)
+    if id.hasPrefix("tab_stop_") { return String(id.dropFirst("tab_stop_".count)) }
+    let d = axString(el, kAXDescriptionAttribute)
+    return d.isEmpty ? axString(el, kAXTitleAttribute) : d
+}
+
+// 依据: 与 allowToolConfirmation 同深度扫描会话正文；卡片标题须与组内某个 AXHeading 完全相同，
+// 且组内有启用的 tab_stop_* 按钮，才算一张确认卡。备份上限卡另有专门处理，这里排除。
+func findConfirmationCards(_ window: AXUIElement) -> [(card: ConfirmationCard, buttons: [String: AXUIElement])] {
+    let scanDepth = 20
+    let cardInnerDepth = 3
+    var groups: [AXUIElement] = []
+    axFindAll(window, maxDepth: scanDepth, pred: { el in
+        axString(el, kAXRoleAttribute) == "AXGroup" && !axString(el, kAXDescriptionAttribute).isEmpty
+    }, out: &groups)
+    var out: [(card: ConfirmationCard, buttons: [String: AXUIElement])] = []
+    for g in groups {
+        if isBackupLimitCardGroup(g) { continue }
+        let title = axString(g, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasHeading = axFind(g, maxDepth: 2, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXHeading" &&
+            [kAXDescriptionAttribute, kAXValueAttribute, kAXTitleAttribute].contains {
+                axString(el, $0).trimmingCharacters(in: .whitespacesAndNewlines) == title
+            }
+        }) != nil
+        guard hasHeading else { continue }
+        var btnEls: [AXUIElement] = []
+        axFindAll(g, maxDepth: cardInnerDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXButton" &&
+            axString(el, kAXIdentifierAttribute).hasPrefix("tab_stop_") &&
+            axBool(el, kAXEnabledAttribute) != false
+        }, out: &btnEls)
+        guard !btnEls.isEmpty else { continue }
+        var labels: [String] = []
+        var map: [String: AXUIElement] = [:]
+        for b in btnEls {
+            let label = confirmationButtonLabel(b)
+            if label.isEmpty || map[label] != nil { continue }
+            labels.append(label)
+            map[label] = b
+        }
+        var body = ""
+        if let t = axFind(g, maxDepth: cardInnerDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXStaticText" &&
+            !axString(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            axString(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines) != title
+        }) {
+            body = axString(t, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let kind: String
+        var names: [String] = []
+        if let n = folderAccessNames(title) {
+            kind = "folder_access"
+            names = n
+        } else if let n = toolConfirmationName(title) {
+            kind = "tool"
+            names = [n]
+        } else {
+            kind = "unknown"
+        }
+        out.append((ConfirmationCard(kind: kind, title: title, body: body, names: names, buttons: labels), map))
+    }
+    return out
+}
+
 func allowToolConfirmation(_ window: AXUIElement) -> String? {
     // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按。
     let promptDepth = 18
@@ -2859,6 +2950,8 @@ func allowToolConfirmation(_ window: AXUIElement) -> String? {
 if cmd == "conv-status" {
     var convId = ""
     var allowTool = false
+    var answerButton = ""
+    var expectTitle = ""
     var i = 1
     while i < args.count {
         if args[i] == "--conv-id", i + 1 < args.count {
@@ -2867,6 +2960,12 @@ if cmd == "conv-status" {
         } else if args[i] == "--allow-tool-confirmation" {
             allowTool = true
             i += 1
+        } else if args[i] == "--answer-confirmation", i + 1 < args.count {
+            answerButton = args[i + 1]
+            i += 2
+        } else if args[i] == "--expect-title", i + 1 < args.count {
+            expectTitle = args[i + 1]
+            i += 2
         } else {
             i += 1
         }
@@ -2923,7 +3022,10 @@ if cmd == "conv-status" {
     let sel = isElementOrRowSelected(item.element)
     let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
     var toolAllowed: String?
-    if needsAttention && allowTool {
+    var confirmation: ConfirmationCard?
+    var confirmationAnswered: Bool?
+    let answering = !answerButton.isEmpty
+    if needsAttention && (allowTool || answering) {
         if !isSelected { axPress(item.element) }
         let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
             guard let window = getMainWindow(axApp),
@@ -2932,8 +3034,29 @@ if cmd == "conv-status" {
             return state.btnSelected || state.btnValueSelected || state.parentRowSelected
         }
         if selected, let window = getMainWindow(axApp) {
-            toolAllowed = allowToolConfirmation(window)
+            if allowTool && !answering {
+                toolAllowed = allowToolConfirmation(window)
+            }
+            if toolAllowed == nil {
+                let cards = findConfirmationCards(window)
+                // 只在恰好一张卡时处理，避免多张卡时点错。
+                if cards.count == 1 {
+                    confirmation = cards[0].card
+                    if answering {
+                        if !expectTitle.isEmpty && cards[0].card.title == expectTitle,
+                           let btn = cards[0].buttons[answerButton] {
+                            confirmationAnswered = axPress(btn) == .success
+                        } else {
+                            confirmationAnswered = false
+                        }
+                    }
+                } else if answering {
+                    confirmationAnswered = false
+                }
+            }
         }
+    } else if answering {
+        confirmationAnswered = false
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
     let mwNow = getMainWindow(axApp)
@@ -2961,6 +3084,8 @@ if cmd == "conv-status" {
         sidebar_scroll_before: search.scrollBefore,
         sidebar_scroll_after: scrollAfter,
         tool_allowed: toolAllowed,
+        confirmation: confirmation,
+        confirmation_answered: confirmationAnswered,
         step_timings_ms: [
             "ensure_sidebar_ms": ensureSidebarMs,
             "find_conv_ms": findConvMs,

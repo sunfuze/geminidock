@@ -73,6 +73,25 @@ def on_sigterm(signum, _frame):
 
 signal.signal(signal.SIGTERM, on_sigterm)
 
+answered_choice = ""
+if "CONFIRM" in brief_text:
+    answer = task_path.with_name(task_path.stem + ".answer.json")
+    meta["pending_confirmation"] = {
+        "id": "q1", "kind": "folder_access", "title": "Allow access to mod?",
+        "body": "Allow Gemini to see and control mod to complete your task?",
+        "names": ["mod"], "paths": {"mod": ""}, "buttons": ["Cancel", "Allow"],
+        "options": ["allow", "always", "deny"], "answer_path": str(answer), "asked_ts": time.time(),
+    }
+    task_path.write_text(json.dumps(meta), encoding="utf-8")
+    deadline = time.time() + 10.0
+    while time.time() < deadline and not answer.exists():
+        time.sleep(0.05)
+    if answer.exists():
+        answered_choice = json.loads(answer.read_text(encoding="utf-8"))["choice"]
+        answer.unlink()
+    meta.pop("pending_confirmation", None)
+    task_path.write_text(json.dumps(meta), encoding="utf-8")
+
 if "CANCEL_SLOW" in brief_text:
     time.sleep(10.0)
 elif "SLOW" in brief_text:
@@ -81,7 +100,7 @@ elif "SLOW" in brief_text:
 if "NOISY_STDERR" in brief_text:
     sys.stderr.write("[gemini-app-run] 模拟尾部 stderr 日志\\n")
 
-res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
+res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\nchoice={answered_choice}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
 meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
@@ -129,6 +148,72 @@ class McpServerTests(unittest.TestCase):
             else:
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_modern_task_relays_confirmation_as_elicitation(self) -> None:
+        """runner 等确认时：声明 elicitation 的客户端看到 input_required，tasks/update 的回答写回 runner；
+        没声明 elicitation 的客户端仍是 working，statusMessage 提示调用 respond。"""
+        env = dict(os.environ, GEMINI_APP_RUN_BIN=str(self.mock_bin), GEMINI_APP_RUN_STATE_DIR=str(self.state_dir))
+        with subprocess.Popen([sys.executable, mcp_server.__file__], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            rid = [0]
+
+            def call(method, meta, **params):
+                rid[0] += 1
+                params["_meta"] = meta
+                proc.stdin.write(json.dumps(dict(jsonrpc="2.0", id=rid[0], method=method, params=params)) + "\n")
+                proc.stdin.flush()
+                while True:
+                    msg = json.loads(proc.stdout.readline())
+                    if msg.get("id") == rid[0]:
+                        return msg
+
+            def poll(tid, meta, until):
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    res = call("tasks/get", meta, taskId=tid)["result"]
+                    if until(res):
+                        return res
+                    time.sleep(0.1)
+                self.fail(f"task {tid} never reached expected state")
+
+            watchdog = threading.Timer(30, proc.kill)
+            watchdog.start()
+            try:
+                plain = _modern_meta(with_tasks=True)
+                elicit = _modern_meta(with_tasks=True)
+                elicit["io.modelcontextprotocol/clientCapabilities"]["elicitation"] = {"form": {}}
+
+                tid = call("tools/call", elicit, name="dispatch",
+                           arguments={"dir": str(self.tmp), "brief_text": "CONFIRM"})["result"]["taskId"]
+                # 没声明 elicitation：保持 working，只在 statusMessage 里提示。
+                res = poll(tid, plain, lambda r: "Allow access to mod?" in (r.get("statusMessage") or ""))
+                self.assertEqual(res["status"], "working")
+                self.assertNotIn("inputRequests", res)
+                self.assertIn("respond(", res["statusMessage"])
+
+                res = poll(tid, elicit, lambda r: r["status"] == "input_required")
+                self.assertEqual(res["resultType"], "complete")
+                (key, req), = res["inputRequests"].items()
+                self.assertEqual(req["method"], "elicitation/create")
+                schema = req["params"]["requestedSchema"]["properties"]["choice"]
+                self.assertEqual(schema["enum"], ["allow", "always", "deny"])
+                self.assertIn("Allow access to mod?", req["params"]["message"])
+
+                # 未知 key 被忽略；cancel 表示稍后再答，也不写回答。
+                self.assertEqual(call("tasks/update", elicit, taskId=tid,
+                                      inputResponses={"bogus": {"action": "accept", "content": {"choice": "deny"}}})["result"]["resultType"], "complete")
+                call("tasks/update", elicit, taskId=tid, inputResponses={key: {"action": "cancel"}})
+                self.assertEqual(poll(tid, elicit, lambda r: True)["status"], "input_required")
+
+                # 用户在宿主里选「始终允许」：写回 runner，任务完成。
+                call("tasks/update", elicit, taskId=tid,
+                     inputResponses={key: {"action": "accept", "content": {"choice": "always"}}})
+                done = poll(tid, elicit, lambda r: r["status"] == "completed")
+                self.assertIn("choice=always", done["result"]["content"][0]["text"])
+            finally:
+                watchdog.cancel()
+                proc.stdin.close()
+                proc.wait(timeout=10)
 
     def test_modern_2026_07_28_over_stdio(self) -> None:
         env = dict(
@@ -178,7 +263,7 @@ class McpServerTests(unittest.TestCase):
                 self.assertEqual(tl["resultType"], "complete")
                 self.assertEqual(tl["cacheScope"], "public")
                 self.assertIn("ttlMs", tl)
-                self.assertEqual({t["name"] for t in tl["tools"]}, {"dispatch", "followup", "status"})
+                self.assertEqual({t["name"] for t in tl["tools"]}, {"dispatch", "followup", "status", "respond"})
 
                 # 4. dispatch with tasks extension -> CreateTaskResult (working) -> completed with inlined result
                 send(
@@ -429,10 +514,50 @@ class McpServerTests(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
 
+    def test_status_shows_pending_confirmation_and_respond_writes_answer(self) -> None:
+        """status 带出待确认问题；respond 写回答文件，拒绝 always、无效选项和过期的确认 ID。"""
+        tasks_dir = self.state_dir / "tasks"
+        answer = tasks_dir / "T-CONF-111.answer.json"
+        state = {
+            "task_id": "T-CONF", "status": "running", "pid": 111,
+            "pending_confirmation": {
+                "id": "q1", "kind": "folder_access", "title": "Allow access to mod?",
+                "body": "Allow Gemini to see and control mod", "names": ["mod"],
+                "paths": {"mod": "/Users/x/go/pkg/mod"}, "options": ["allow", "always", "deny"],
+                "answer_path": str(answer), "asked_ts": 1.0,
+            },
+        }
+        (tasks_dir / "T-CONF-111.json").write_text(json.dumps(state), encoding="utf-8")
+
+        def call(name, **args):
+            return mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                              "params": {"name": name, "arguments": args}})["result"]
+
+        st = json.loads(call("status", task_id="T-CONF")["content"][0]["text"])
+        self.assertEqual(st["pending_confirmation"]["title"], "Allow access to mod?")
+        self.assertNotIn("answer_path", st["pending_confirmation"])
+        self.assertIn("respond", st["message"])
+
+        self.assertTrue(call("respond", task_id="T-CONF", choice="always")["isError"])
+        self.assertTrue(call("respond", task_id="T-CONF", choice="bogus")["isError"])
+        self.assertTrue(call("respond", task_id="T-CONF", choice="allow", confirmation_id="q9")["isError"])
+        self.assertFalse(answer.exists())
+
+        res = call("respond", task_id="T-CONF", choice="allow", confirmation_id="q1")
+        self.assertFalse(res.get("isError"), res)
+        self.assertEqual(json.loads(answer.read_text(encoding="utf-8"))["choice"], "allow")
+
+        # 回答路径被改到任务目录以外时拒绝写入。
+        state["pending_confirmation"]["answer_path"] = str(self.tmp / "elsewhere.answer.json")
+        (tasks_dir / "T-CONF-111.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(call("respond", task_id="T-CONF", choice="deny")["isError"])
+        self.assertFalse((self.tmp / "elsewhere.answer.json").exists())
+
     def test_tools_list_schema(self) -> None:
         resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {t["name"]: set(t["inputSchema"]["properties"].keys()) for t in resp["result"]["tools"]}
-        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status"})
+        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status", "respond"})
+        self.assertTrue({"task_id", "choice", "confirmation_id"}.issubset(tools["respond"]))
         self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["dispatch"]))
         self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["followup"]))
         self.assertTrue({"all", "task_id"}.issubset(tools["status"]))

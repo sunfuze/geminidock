@@ -8,6 +8,8 @@ gemini-app-run: 把本机 /Applications/Gemini.app 任务模式当作纯后台 C
   gemini-app-run pool-status
   gemini-app-run pool-free --dir <项目文件夹> [--json]
   gemini-app-run prune-convs [--keep N] [--yes --ids <会话ID,...>]
+  gemini-app-run respond --task-id <任务ID> --choice <allow|always|deny>
+  gemini-app-run approvals [list | add <目录> | revoke <目录>]
   gemini-app-run setup-roots [父目录 ...]
   gemini-app-run connect-folder --dir <父目录>
   gemini-app-run resolve-mount --dir <项目文件夹> [--json]
@@ -52,6 +54,10 @@ LOCK_HOLD_LOG_FILE = STATE_DIR / "lock_hold.jsonl"
 HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 APP_HEALTH_STATE_FILE = STATE_DIR / "app_health.json"
 POOL_FILE = STATE_DIR / "conv_pool.json"
+# 目录访问「始终允许」规则放在家目录配置里，重启不丢；可用环境变量覆盖（测试用）。
+APPROVALS_FILE = Path(os.environ.get(
+    "GEMINI_APP_RUN_APPROVALS_FILE", str(Path.home() / ".config" / "geminidock" / "approvals.json")
+)).expanduser()
 
 
 def _default_parent_roots() -> list[str]:
@@ -2042,6 +2048,319 @@ def try_check_conv_status_nonblocking(conv_id: str, *, allow_tool: bool = False)
     return (code == 0 and bool(data.get("ok"))), data
 
 
+# ---------- Gemini 确认卡转交与目录访问规则 ----------
+# 依据: 转交给宿主/用户的问题最长等 30 分钟，期间不跑 needs_attention 的 5 分钟失败计时。
+CONFIRM_WAIT_SEC = 30 * 60.0
+# 依据: 实测点 Allow 后关联文件夹 plist 落盘有数秒延迟（2s 内读不到），按 0.5s 轮询最多等 15s。
+CONNECTED_FOLDERS_SETTLE_SEC = 15.0
+CONNECTED_FOLDERS_POLL_SEC = 0.5
+# 这些目录存放凭据或覆盖整个家目录，永远不自动放行，也不能设为「始终允许」。
+NEVER_AUTO_ALLOW_REL = (
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".password-store",
+    ".config/gh", ".config/gcloud", ".config/op", "Library/Keychains", "Library/Cookies",
+    "Library/Application Support/Google/Chrome", "Library/Mobile Documents",
+)
+ALLOW_BUTTON_LABELS = ("allow", "允许")
+DENY_BUTTON_LABELS = ("cancel", "deny", "don't allow", "取消", "拒绝", "不允许")
+
+
+def get_confirm_wait_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_CONFIRM_WAIT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.2, float(raw))
+        except ValueError:
+            pass
+    return CONFIRM_WAIT_SEC
+
+
+def load_approvals() -> dict:
+    try:
+        data = json.loads(APPROVALS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("folders"), list):
+            return data
+    except Exception:
+        pass
+    return {"folders": []}
+
+
+def save_approvals(data: dict) -> None:
+    APPROVALS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = APPROVALS_FILE.with_name(f".{APPROVALS_FILE.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(APPROVALS_FILE)
+
+
+def folder_never_auto(path: str) -> bool:
+    """家目录本身、根目录和凭据目录（及其上级）一律不自动放行。"""
+    real = os.path.realpath(os.path.expanduser(path))
+    home = os.path.realpath(str(Path.home()))
+    if real in ("/", home) or not real.startswith("/"):
+        return True
+    for rel in NEVER_AUTO_ALLOW_REL:
+        sens = os.path.join(home, rel)
+        if real == sens or real.startswith(sens + "/") or sens.startswith(real.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def folder_approved(path: str, approvals: dict | None = None) -> bool:
+    real = os.path.realpath(path)
+    for rule in (approvals or load_approvals()).get("folders", []):
+        rp = str((rule or {}).get("path") or "").rstrip("/")
+        if rp and (real == rp or real.startswith(rp + "/")):
+            return True
+    return False
+
+
+def add_folder_approval(path: str, source: str = "") -> tuple[bool, str]:
+    real = os.path.realpath(os.path.expanduser(path))
+    if folder_never_auto(real):
+        return False, f"{real} 是家目录、根目录或存放凭据的目录，不能设为始终允许"
+    if not os.path.isdir(real):
+        return False, f"{real} 不存在或不是目录"
+    data = load_approvals()
+    if any(str(r.get("path")) == real for r in data["folders"] if isinstance(r, dict)):
+        return True, "已在规则中"
+    data["folders"].append({
+        "path": real,
+        "added_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "source": source,
+    })
+    save_approvals(data)
+    return True, ""
+
+
+def revoke_folder_approval(path: str) -> bool:
+    real = os.path.realpath(os.path.expanduser(path))
+    data = load_approvals()
+    kept = [r for r in data["folders"] if not (isinstance(r, dict) and str(r.get("path")) in (real, path))]
+    if len(kept) == len(data["folders"]):
+        return False
+    data["folders"] = kept
+    save_approvals(data)
+    return True
+
+
+def list_connected_folders() -> list[str]:
+    code, data = run_helper_json(["resolve-mount", "--dir", str(Path.home())])
+    folders = data.get("connected_folders") if isinstance(data, dict) else None
+    if not isinstance(folders, list):
+        return []
+    return [os.path.realpath(str(f)) for f in folders if f]
+
+
+def resolve_folder_names(names: list[str], connected: list[str]) -> dict[str, str]:
+    """卡片只显示目录名：在关联文件夹里按目录名反查，只有唯一匹配才算解析成功。"""
+    out: dict[str, str] = {}
+    for name in names:
+        cands = [p for p in connected if os.path.basename(p.rstrip("/")) == name]
+        out[name] = cands[0] if len(cands) == 1 else ""
+    return out
+
+
+def confirmation_buttons(conf: dict) -> tuple[str, str]:
+    buttons = [str(b) for b in (conf.get("buttons") or [])]
+    allow = next((b for b in buttons if b.strip().lower() in ALLOW_BUTTON_LABELS), "")
+    deny = next((b for b in buttons if b.strip().lower() in DENY_BUTTON_LABELS), "")
+    return allow, deny
+
+
+def confirmation_options(conf: dict) -> list[str]:
+    allow, deny = confirmation_buttons(conf)
+    opts: list[str] = []
+    if allow:
+        opts.append("allow")
+        if conf.get("kind") == "folder_access":
+            opts.append("always")
+    if deny:
+        opts.append("deny")
+    opts.extend(b for b in (conf.get("buttons") or []) if b not in (allow, deny))
+    return opts
+
+
+def confirmation_choice_button(pending: dict, choice: str) -> str:
+    allow, deny = confirmation_buttons(pending)
+    c = (choice or "").strip()
+    if c in ("allow", "always"):
+        return allow if (c != "always" or pending.get("kind") == "folder_access") else ""
+    if c == "deny":
+        return deny
+    return c if c in (pending.get("buttons") or []) and c not in (allow, deny) else ""
+
+
+def answer_confirmation(conv_id: str, title: str, button: str) -> bool:
+    """重新读卡片，标题与转交时一致才点按钮；卡片变了就不点。"""
+    with fair_lock("answer-confirmation", LOCK_PRIORITY_HIGH, wait_sec=get_status_lock_wait_sec()) as locked:
+        if not locked:
+            return False
+        code, data = run_helper_json(
+            ["conv-status", "--conv-id", conv_id, "--answer-confirmation", button, "--expect-title", title]
+        )
+    return code == 0 and bool(data.get("confirmation_answered"))
+
+
+def confirmation_answer_path(state_file: Path) -> Path:
+    return state_file.with_name(state_file.stem + ".answer.json")
+
+
+def read_confirmation_answer(pending: dict) -> dict | None:
+    path = Path(str(pending.get("answer_path") or ""))
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    if not isinstance(data, dict) or data.get("id") != pending.get("id"):
+        # 回答的是旧问题，丢弃。
+        path.unlink(missing_ok=True)
+        return None
+    return data
+
+
+def write_confirmation_answer(pending: dict, choice: str, by: str) -> None:
+    path = Path(str(pending["answer_path"]))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({
+        "id": pending.get("id"),
+        "choice": choice,
+        "by": by,
+        "at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _new_connected_paths(before: list[str], expect_names: list[str] | None = None) -> list[str]:
+    """点 Allow 后读关联文件夹列表的新增项；给了目录名时等到这些名字都出现（或超时）。"""
+    seen = set(before)
+    deadline = time.time() + CONNECTED_FOLDERS_SETTLE_SEC
+    while True:
+        added = [p for p in list_connected_folders() if p not in seen]
+        names = {os.path.basename(p) for p in added}
+        if expect_names is None and added:
+            return added
+        if expect_names is not None and all(n in names for n in expect_names):
+            return added
+        if time.time() >= deadline:
+            return added
+        time.sleep(CONNECTED_FOLDERS_POLL_SEC)
+
+
+def remember_always_folders(pending: dict, connected_before: list[str], task_id: str) -> tuple[list[str], list[str]]:
+    """「始终允许」：把卡片上每个目录名解析成完整路径写进规则。新出现在关联列表里的目录优先。"""
+    paths = dict(pending.get("paths") or {})
+    unresolved = [n for n in (pending.get("names") or []) if not paths.get(n)]
+    added = _new_connected_paths(connected_before, unresolved) if unresolved else []
+    stored: list[str] = []
+    skipped: list[str] = []
+    for name in pending.get("names") or []:
+        cands = [p for p in added if os.path.basename(p) == name]
+        path = cands[0] if len(cands) == 1 else str(paths.get(name) or "")
+        if not path:
+            skipped.append(f"{name}（无法确定完整路径）")
+            continue
+        ok, msg = add_folder_approval(path, source=f"task {task_id}")
+        if ok:
+            stored.append(path)
+        else:
+            skipped.append(msg)
+    return stored, skipped
+
+
+def process_confirmation(state: dict, state_file: Path, task_id: str, conv_id: str, chk_data: dict, now: float) -> str:
+    """处理会话里的确认卡。返回 answered（已点）/ pending（等回答）/ expired（等太久）/ none（没有可处理的卡）。"""
+    conf = chk_data.get("confirmation") if isinstance(chk_data.get("confirmation"), dict) else None
+    pending = state.get("pending_confirmation") if isinstance(state.get("pending_confirmation"), dict) else None
+
+    if pending:
+        ans = read_confirmation_answer(pending)
+        if ans:
+            Path(str(pending["answer_path"])).unlink(missing_ok=True)
+            choice = str(ans.get("choice") or "")
+            button = confirmation_choice_button(pending, choice)
+            if not button:
+                eprint(f"[gemini-app-run] 忽略无效回答 {choice!r}（可选：{', '.join(pending.get('options') or [])}）")
+                return "pending"
+            before = list_connected_folders() if choice == "always" else []
+            if not answer_confirmation(conv_id, str(pending.get("title") or ""), button):
+                # 卡片已变化或已被人在 Gemini 里处理：丢掉旧问题，下次轮询重新读。
+                state.pop("pending_confirmation", None)
+                save_state(state_file, state)
+                eprint(f"[gemini-app-run] 回答「{choice}」时确认卡已变化，未点击，下次轮询重新读取。")
+                return "none"
+            record = {"title": pending.get("title"), "choice": choice, "button": button,
+                      "by": ans.get("by") or "", "at": datetime.datetime.now().isoformat(timespec="seconds")}
+            if choice == "always":
+                stored, skipped = remember_always_folders(pending, before, task_id)
+                record["remembered"] = stored
+                if skipped:
+                    record["not_remembered"] = skipped
+                eprint(f"[gemini-app-run] 已记住始终允许的目录：{', '.join(stored) or '无'}"
+                       + (f"；未记住：{'; '.join(skipped)}" if skipped else ""))
+            state.setdefault("confirmations", []).append(record)
+            state.pop("pending_confirmation", None)
+            save_state(state_file, state)
+            eprint(f"[gemini-app-run] 已按回答「{choice}」点击「{button}」：{pending.get('title')}")
+            return "answered"
+        if now - float(pending.get("asked_ts") or now) >= get_confirm_wait_sec():
+            state["confirmation_expired"] = pending
+            state.pop("pending_confirmation", None)
+            save_state(state_file, state)
+            return "expired"
+        if conf is None or conf.get("title") == pending.get("title"):
+            return "pending"
+        # 换成了另一张卡：丢掉旧问题，按新卡处理。
+        state.pop("pending_confirmation", None)
+
+    if not conf or not conf.get("buttons"):
+        return "none"
+
+    question = {k: conf.get(k) for k in ("kind", "title", "body", "names", "buttons")}
+    allow, _deny = confirmation_buttons(conf)
+    if conf.get("kind") == "folder_access" and allow and conf.get("names"):
+        connected = list_connected_folders()
+        resolved = resolve_folder_names(list(conf["names"]), connected)
+        question["paths"] = resolved
+        approvals = load_approvals()
+        if all(resolved.values()) and all(
+            folder_approved(p, approvals) and not folder_never_auto(p) for p in resolved.values()
+        ):
+            if answer_confirmation(conv_id, str(conf["title"]), allow):
+                # 已全部在关联列表里，正常不会新增；只做一次短检查，发现规则外的新目录就告警。
+                unexpected = [p for p in list_connected_folders() if p not in set(connected) and not folder_approved(p, approvals)]
+                record = {"title": conf["title"], "choice": "auto", "button": allow, "by": "approvals",
+                          "paths": list(resolved.values()),
+                          "at": datetime.datetime.now().isoformat(timespec="seconds")}
+                if unexpected:
+                    record["unexpected_new_folders"] = unexpected
+                    eprint(f"[gemini-app-run] 警告：自动允许后关联列表新增了规则外的目录 {unexpected}，请核对。")
+                state.setdefault("confirmations", []).append(record)
+                save_state(state_file, state)
+                eprint(f"[gemini-app-run] 已按「始终允许」规则自动允许访问：{', '.join(resolved.values())}")
+                return "answered"
+            return "none"
+
+    state_counter = int(state.get("confirmation_seq") or 0) + 1
+    state["confirmation_seq"] = state_counter
+    question.update({
+        "id": f"q{state_counter}",
+        "options": confirmation_options(conf),
+        "answer_path": str(confirmation_answer_path(state_file)),
+        "asked_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "asked_ts": now,
+    })
+    state["pending_confirmation"] = question
+    save_state(state_file, state)
+    eprint(
+        f"[gemini-app-run] 任务 {task_id} 需要确认：{question['title']}（可选：{', '.join(question['options'])}）。"
+        f"回答：gemini-app-run respond --task-id {task_id} --choice <选项>；"
+        f"最多等 {fmt_duration(get_confirm_wait_sec())}。"
+    )
+    return "pending"
+
+
 def stop_active_conversation(conv_id: str) -> bool:
     if not conv_id:
         return False
@@ -2343,6 +2662,67 @@ def wait_prepared_slot_idle(cid: str, max_wait_sec: float = 15.0) -> bool:
             return True
         time.sleep(0.5)
     return False
+
+
+def find_task_state_file(task_id: str) -> Path | None:
+    tid = (task_id or "").strip()
+    if not tid or "/" in tid or not TASKS_DIR.is_dir():
+        return None
+    files = sorted(TASKS_DIR.glob(f"{tid}-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = [f for f in files if not f.name.endswith(".answer.json")]
+    return files[0] if files else None
+
+
+def cmd_respond(args) -> int:
+    """回答任务正在等待的 Gemini 确认卡。"""
+    if not args.task_id or not args.choice:
+        eprint("错误：respond 需要 --task-id 和 --choice")
+        return 2
+    sf = find_task_state_file(args.task_id)
+    state = json.loads(sf.read_text(encoding="utf-8")) if sf else {}
+    pending = state.get("pending_confirmation") if isinstance(state.get("pending_confirmation"), dict) else None
+    if not pending:
+        eprint(f"任务 {args.task_id} 没有待回答的确认。")
+        return 1
+    if args.confirmation_id and args.confirmation_id != pending.get("id"):
+        eprint(f"确认 ID 不符：当前待回答的是 {pending.get('id')}「{pending.get('title')}」")
+        return 1
+    if args.choice not in (pending.get("options") or []):
+        eprint(f"无效选项 {args.choice!r}，可选：{', '.join(pending.get('options') or [])}")
+        return 2
+    write_confirmation_answer(pending, args.choice, by="cli")
+    print(f"已提交「{args.choice}」：{pending.get('title')}。runner 下次检查会话时（约 {fmt_duration(get_continue_check_interval_sec())} 内）点击。")
+    return 0
+
+
+def cmd_approvals(args) -> int:
+    """查看 / 添加 / 撤销目录访问的「始终允许」规则。"""
+    action = (args.roots[0] if args.roots else "list").strip()
+    target = args.roots[1] if len(args.roots) > 1 else ""
+    if action == "list":
+        rules = load_approvals()["folders"]
+        if not rules:
+            print(f"没有「始终允许」的目录规则（{APPROVALS_FILE}）。")
+            return 0
+        print(f"「始终允许」的目录（含子目录，{APPROVALS_FILE}）：")
+        for r in rules:
+            print(f"  - {r.get('path')} | 添加于 {r.get('added_at', '-')} | 来源 {r.get('source') or '-'}")
+        return 0
+    if action in ("add", "revoke") and not target:
+        eprint(f"错误：approvals {action} 需要目录路径")
+        return 2
+    if action == "add":
+        ok, msg = add_folder_approval(target, source="cli")
+        print(msg or f"已添加：{os.path.realpath(os.path.expanduser(target))}") if ok else eprint(f"未添加：{msg}")
+        return 0 if ok else 1
+    if action == "revoke":
+        if revoke_folder_approval(target):
+            print(f"已撤销：{target}")
+            return 0
+        eprint(f"规则里没有 {target}")
+        return 1
+    eprint("用法：gemini-app-run approvals [list | add <目录> | revoke <目录>]")
+    return 2
 
 
 def cmd_prune_convs(args) -> int:
@@ -3332,8 +3712,21 @@ def cmd_run(args) -> int:
                         state["app_state"] = "working"
                         touch_alive_file(task_dir, now)
                         save_state(state_file, state)
+                    elif chk_data.get("needs_attention") and process_confirmation(
+                        state, state_file, task_id, active_conv_id, chk_data, now
+                    ) in ("answered", "pending"):
+                        # 确认卡已自动处理或已转交，等回答期间不跑 needs_attention 失败计时。
+                        needs_attention_since = None
+                        state.pop("needs_attention_since", None)
+                        if state.get("pending_confirmation"):
+                            state["app_state"] = "needs_attention"
+                        else:
+                            state["app_state"] = "working"
+                            touch_alive_file(task_dir, now)
+                        save_state(state_file, state)
                     elif chk_data.get("needs_attention"):
                         state["app_state"] = "needs_attention"
+                        expired_q = state.get("confirmation_expired") if isinstance(state.get("confirmation_expired"), dict) else None
                         if needs_attention_since is None:
                             needs_attention_since = now
                             state["needs_attention_since"] = checked_iso
@@ -3345,12 +3738,14 @@ def cmd_run(args) -> int:
                         if done_now:
                             save_state(state_file, state)
                             continue
-                        if now - needs_attention_since >= needs_attention_fail_sec:
+                        if expired_q or now - needs_attention_since >= needs_attention_fail_sec:
                             lease_last_done = False
                             lease_last_outcome = "needs_attention"
                             state["stop_verified"] = stop_active_conversation(active_conv_id)
                             elapsed = round(now - started_ts, 2)
                             reason = f"Gemini App 对话在等人确认(需要注意),会话 {active_conv_id}"
+                            if expired_q:
+                                reason += f"；问题「{expired_q.get('title')}」等了 {fmt_duration(get_confirm_wait_sec())} 没有回答"
                             state["status"] = "failed"
                             state["app_state"] = "needs_attention"
                             state["finished_at"] = checked_iso
@@ -3594,8 +3989,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "prune-convs", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / prune-convs / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "prune-convs", "respond", "approvals", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / prune-convs / respond / approvals / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -3611,6 +4006,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep", type=int, default=None, help="配合 prune-convs 使用，每个挂载目录保留的空闲槽位数（默认 3）")
     p.add_argument("--yes", action="store_true", help="配合 prune-convs 使用，确认删除（默认只预览）；必须同时给 --ids")
     p.add_argument("--ids", default="", help="配合 prune-convs --yes 使用，逗号分隔的会话 ID，只删除其中仍符合条件的")
+    p.add_argument("--task-id", help="配合 respond 使用：要回答确认的任务 ID")
+    p.add_argument("--choice", help="配合 respond 使用：allow / always（仅目录访问）/ deny，或卡片上的按钮原文")
+    p.add_argument("--confirmation-id", help="配合 respond 使用：只回答这个确认 ID（防止答到新出现的问题）")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
@@ -3645,6 +4043,10 @@ def main() -> int:
         return cmd_pool_free(args)
     if args.command == "prune-convs":
         return cmd_prune_convs(args)
+    if args.command == "respond":
+        return cmd_respond(args)
+    if args.command == "approvals":
+        return cmd_approvals(args)
     if args.command == "dismiss-backup-prompt":
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":

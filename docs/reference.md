@@ -19,6 +19,10 @@ gemini-app-run pool-status
 gemini-app-run pool-free --dir <项目目录> [--json]
 gemini-app-run prune-convs [--keep 3]                     # 预览可删除的多余槽位会话
 gemini-app-run prune-convs --yes --ids <会话ID,...>       # 按预览给出的 ID 删除
+
+# Gemini 确认转交与目录访问规则
+gemini-app-run respond --task-id <任务ID> --choice <allow|always|deny>   # 回答任务正在等待的确认
+gemini-app-run approvals [list | add <目录> | revoke <目录>]              # 管理「始终允许」的目录
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
@@ -79,6 +83,28 @@ bash uninstall.sh [--dry-run] [--all]
 3. **`status`**
    - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态与最新 `result.md` 正文）
    - 说明：`mcp_server.py` 对 `tools/call` 采用并发工作线程分发，长时 `dispatch` / `followup` 等待期间同一 stdio 连接上的 `status` 与 `ping` 立即响应不阻塞。
+   - 任务在等 Gemini 的确认时，返回里多一个 `pending_confirmation`（`id`、`kind`、`title`、`body`、`names`、`paths`、`options`）和提示文字。
+4. **`respond`**
+   - 必填：`task_id`、`choice`（`allow` / `deny`，或卡片上的按钮原文）；可选：`confirmation_id`（只回答这个问题）
+   - 把回答交给 runner，runner 下次检查会话时点击对应按钮。`always`（始终允许）会永久放行目录，只能由用户通过命令行或宿主的确认框选择，这个工具会拒绝。
+
+### Gemini 确认转交
+
+Gemini 在任务里弹出确认卡（例如「Allow access to mod?」）时，runner 不再等 5 分钟后以退出码 `17` 失败，而是按类型处理：
+
+| 类型 | 处理 |
+| :--- | :--- |
+| 工具运行（「Do you want to run …?」） | 维持原样，自动允许 |
+| 备份上限（「不备份继续」） | 维持原样，自动点「继续」 |
+| 目录访问（「Allow access to …?」） | 卡片上每个目录名都能在 Gemini 的关联文件夹里唯一找到完整路径、且都在「始终允许」规则内时自动点 Allow；否则转交，可选 `allow` / `always` / `deny` |
+| 其他 | 转交，选项是 `allow` / `deny` 或卡片上的按钮原文 |
+
+- 卡片只显示目录名。选「始终允许」后，runner 在点 Allow 后从 Gemini 的关联文件夹列表里读出新出现的完整路径，写进 `~/.config/geminidock/approvals.json`（权限 `0600`），规则包含子目录。
+- 家目录、根目录和凭据目录（`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/.config/gh`、`~/Library/Keychains` 等，以及它们的上级目录）永远不会自动放行，也不能加进规则。
+- 转交的问题最多等 30 分钟（`GEMINI_APP_RUN_CONFIRM_WAIT_SEC`），期间不跑原来的 5 分钟失败计时；没人回答则以退出码 `17` 结束，错误信息里带上问题原文。
+- 回答前 runner 会重新读一遍卡片，标题和转交时不一致就不点。
+- 每次自动放行或按回答点击都记录在任务状态的 `confirmations` 里，`status` 会返回。
+- Gemini 的目录授权是按会话生效的：同一个目录在新会话里会再问一次，所以需要这套规则。
 
 ### 两代协议与 Tasks 扩展
 
@@ -116,6 +142,7 @@ bash uninstall.sh [--dry-run] [--all]
 - 两条协议共享同一任务表与并发上限（同时最多 8 个活跃 MCP 任务），采用固定 24 小时保留期（从创建起算）。
 - 任务模式下 `timeout_min` 仍生效，`background` 和 `wait_seconds` 不影响任务创建时机。未传 `params.task`（legacy）或未声明 Tasks 扩展（modern）时沿用普通调用流程，后台任务仍需通过 `status` 查询。
 - 宿主需支持对应协议版本并主动使用任务模式。是否唤醒模型由宿主决定。
+- 2026-07-28 任务在等 Gemini 确认时：请求的 `clientCapabilities` 声明了 `elicitation` 的客户端（如 Claude Code），`tasks/get` 返回 `status: "input_required"`，`inputRequests` 里是一个 `elicitation/create` 表单（字段 `choice`，枚举 `allow` / `always` / `deny`）。用户的回答通过 `tasks/update` 的 `inputResponses` 送回：`accept` 按所选项处理，`decline` 视为拒绝，`cancel` 表示稍后再答。没声明 `elicitation` 的客户端仍看到 `working`，`statusMessage` 里提示调用 `respond`。
 
 ---
 
@@ -132,6 +159,8 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_USER_ALIAS` | 自动从 `account_config` 读取 | 强制指定 Gemini App 账号别名（如 `user2`、`user3`），覆盖自动检测 |
 | `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
+| `GEMINI_APP_RUN_APPROVALS_FILE` | `~/.config/geminidock/approvals.json` | 目录访问「始终允许」规则文件 |
+| `GEMINI_APP_RUN_CONFIRM_WAIT_SEC` | `1800` | 转交的 Gemini 确认最多等待的秒数，超时以退出码 `17` 结束 |
 | `GEMINI_APP_RUN_AUTO_DELETE_CONVS` | `1` | 每个挂载目录空闲槽位超过 3 个（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT`）时，任务结束后在 Gemini 侧栏删除多余的旧槽位会话（每次最多 2 个）。只删 GeminiDock 登记过、已过追问保留期的空闲会话，不删 needs_attention。设为 `0` 只摘出复用池、不删会话 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |

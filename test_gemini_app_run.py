@@ -3004,6 +3004,129 @@ function run(argv) {
         mod.ensure_state_dirs()
         return mod
 
+    def _confirm_env(self):
+        """加载 runner 模块并装上假 helper：可控的关联文件夹列表与确认卡点击记录。"""
+        mod = self._load_cli_module(self.state_dir)
+        mod.APPROVALS_FILE = self.root / "approvals.json"
+        mod.CONNECTED_FOLDERS_SETTLE_SEC = 0
+        env = {"connected": [], "answers": [], "answer_ok": True, "on_allow_add": []}
+
+        def fake_run_helper(args, timeout_sec=None):
+            if args[0] == "resolve-mount":
+                return 0, {"ok": True, "connected_folders": list(env["connected"])}
+            if args[0] == "conv-status" and "--answer-confirmation" in args:
+                button = args[args.index("--answer-confirmation") + 1]
+                title = args[args.index("--expect-title") + 1]
+                env["answers"].append((button, title))
+                if env["answer_ok"] and button == "Allow":
+                    env["connected"].extend(env["on_allow_add"])
+                return 0, {"ok": True, "confirmation_answered": env["answer_ok"]}
+            return 0, {"ok": True}
+
+        mod.run_helper_json = fake_run_helper
+        return mod, env
+
+    @staticmethod
+    def _folder_card(names):
+        return {"needs_attention": True, "conv_found": True, "confirmation": {
+            "kind": "folder_access", "title": f"Allow access to {', '.join(names)}?",
+            "body": "Allow Gemini to see and control …", "names": names, "buttons": ["Cancel", "Allow"]}}
+
+    def test_folder_confirmation_relay_always_then_auto_allow(self):
+        """未授权目录转交并等待回答；选「始终允许」后记住完整路径，下次同目录自动点 Allow。"""
+        mod, env = self._confirm_env()
+        mod_dir = self.root / "go" / "pkg" / "mod"
+        mod_dir.mkdir(parents=True)
+        state_file = mod.TASKS_DIR / "T1-123.json"
+        state = {"task_id": "T1"}
+        chk = self._folder_card(["mod"])
+
+        # 第一次：目录还不在关联列表，只能转交。
+        self.assertEqual(mod.process_confirmation(state, state_file, "T1", "conv-a", chk, 100.0), "pending")
+        pending = state["pending_confirmation"]
+        self.assertEqual(pending["options"], ["allow", "always", "deny"])
+        self.assertEqual(pending["paths"], {"mod": ""})
+        self.assertEqual(env["answers"], [])
+        # 等待回答期间不点任何东西。
+        self.assertEqual(mod.process_confirmation(state, state_file, "T1", "conv-a", chk, 101.0), "pending")
+        self.assertEqual(env["answers"], [])
+
+        # 用户选「始终允许」：点 Allow 后新出现在关联列表里的完整路径写进规则。
+        self.assertEqual(mod.cmd_respond(mod.argparse.Namespace(task_id="T1", choice="bogus", confirmation_id="q1")), 2)
+        self.assertEqual(mod.cmd_respond(mod.argparse.Namespace(task_id="T1", choice="allow", confirmation_id="q9")), 1)
+        self.assertEqual(mod.cmd_respond(mod.argparse.Namespace(task_id="T1", choice="always", confirmation_id="q1")), 0)
+        env["on_allow_add"] = [str(mod_dir.resolve())]
+        self.assertEqual(mod.process_confirmation(state, state_file, "T1", "conv-a", chk, 102.0), "answered")
+        self.assertEqual(env["answers"], [("Allow", "Allow access to mod?")])
+        self.assertNotIn("pending_confirmation", state)
+        self.assertEqual(state["confirmations"][-1]["remembered"], [str(mod_dir.resolve())])
+        self.assertTrue(mod.folder_approved(str(mod_dir / "github.com")))
+        self.assertEqual(oct(mod.APPROVALS_FILE.stat().st_mode & 0o777), "0o600")
+
+        # 新会话再问同一个目录：自动允许，不转交。
+        env["on_allow_add"] = []
+        state2 = {"task_id": "T2"}
+        sf2 = mod.TASKS_DIR / "T2-124.json"
+        self.assertEqual(mod.process_confirmation(state2, sf2, "T2", "conv-b", chk, 200.0), "answered")
+        self.assertNotIn("pending_confirmation", state2)
+        self.assertEqual(state2["confirmations"][-1]["choice"], "auto")
+
+    def test_folder_confirmation_never_auto_when_ambiguous_partial_or_changed(self):
+        """同名目录有歧义、多目录卡只部分授权、回答时卡片已变：都不自动点，或不点。"""
+        mod, env = self._confirm_env()
+        a = self.root / "a" / "cache"
+        b = self.root / "b" / "cache"
+        other = self.root / "tools"
+        for d in (a, b, other):
+            d.mkdir(parents=True)
+        env["connected"] = [str(a.resolve()), str(b.resolve()), str(other.resolve())]
+        for d in (a, b):
+            self.assertTrue(mod.add_folder_approval(str(d))[0])
+        sf = mod.TASKS_DIR / "T3-1.json"
+
+        st = {}
+        self.assertEqual(mod.process_confirmation(st, sf, "T3", "c", self._folder_card(["cache"]), 1.0), "pending")
+        self.assertEqual(st["pending_confirmation"]["paths"], {"cache": ""})
+
+        env["connected"] = [str(a.resolve()), str(other.resolve())]
+        st = {}
+        self.assertEqual(mod.process_confirmation(st, sf, "T3", "c", self._folder_card(["cache", "tools"]), 1.0), "pending")
+        self.assertEqual(env["answers"], [])
+
+        # 回答时卡片已变：不点，丢掉旧问题。
+        mod.write_confirmation_answer(st["pending_confirmation"], "allow", by="test")
+        env["answer_ok"] = False
+        self.assertEqual(mod.process_confirmation(st, sf, "T3", "c", self._folder_card(["cache", "tools"]), 2.0), "none")
+        self.assertNotIn("pending_confirmation", st)
+
+        # 等太久：返回 expired，并留下问题供失败信息使用。
+        os.environ["GEMINI_APP_RUN_CONFIRM_WAIT_SEC"] = "5"
+        try:
+            st = {}
+            mod.process_confirmation(st, sf, "T3", "c", self._folder_card(["tools"]), 10.0)
+            self.assertEqual(mod.process_confirmation(st, sf, "T3", "c", self._folder_card(["tools"]), 20.0), "expired")
+            self.assertEqual(st["confirmation_expired"]["title"], "Allow access to tools?")
+        finally:
+            os.environ.pop("GEMINI_APP_RUN_CONFIRM_WAIT_SEC", None)
+
+    def test_never_auto_folders_and_non_folder_cards(self):
+        """家目录、根目录、凭据目录不能设为始终允许；非目录卡没有 always 选项。"""
+        mod, _env = self._confirm_env()
+        home = Path.home()
+        for p in ("/", str(home), str(home.parent), str(home / ".ssh"), str(home / ".ssh" / "keys"),
+                  str(home / ".config"), str(home / "Library" / "Keychains")):
+            self.assertTrue(mod.folder_never_auto(p), p)
+        self.assertFalse(mod.folder_never_auto(str(home / "go" / "pkg" / "mod")))
+        ok, msg = mod.add_folder_approval(str(home))
+        self.assertFalse(ok)
+        st = {}
+        chk = {"needs_attention": True, "confirmation": {"kind": "unknown", "title": "Send email?", "body": "",
+                                                         "names": [], "buttons": ["Cancel", "Send"]}}
+        self.assertEqual(mod.process_confirmation(st, mod.TASKS_DIR / "T4-1.json", "T4", "c", chk, 1.0), "pending")
+        self.assertEqual(st["pending_confirmation"]["options"], ["deny", "Send"])
+        self.assertEqual(mod.confirmation_choice_button(st["pending_confirmation"], "always"), "")
+        self.assertEqual(mod.confirmation_choice_button(st["pending_confirmation"], "Send"), "Send")
+
     def test_app_slow_criteria_hit_and_miss(self):
         """判据命中/不命中：conv-status 中位数超阈值、连续 dispatch 超时及滚动截断。"""
         mod = self._load_cli_module(self.state_dir)
@@ -3784,7 +3907,7 @@ function run(argv) {
         self.assertEqual(proc.returncode, 0, proc.stderr)
         resps = [json.loads(ln) for ln in proc.stdout.strip().splitlines()]
         tools = resps[1]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["dispatch", "followup", "status"])
+        self.assertEqual([t["name"] for t in tools], ["dispatch", "followup", "status", "respond"])
         for t in tools:
             if t["name"] in ("dispatch", "followup"):
                 self.assertIn("model", t["inputSchema"]["properties"])
