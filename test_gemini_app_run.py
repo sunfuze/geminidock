@@ -3207,6 +3207,47 @@ function run(argv) {
         finally:
             mod.time.sleep = orig_sleep
 
+    def test_prepare_pool_dismisses_backup_prompt_and_marks_stuck_slot(self):
+        """槽位初始化卡在备份确认时点一次「继续」；仍未空闲的槽位登记为 needs_attention，不会被派活复用。"""
+        mod = self._load_cli_module(self.state_dir)
+        calls = []
+        dismissed = {"done": False}
+
+        def fake_run_helper(args, timeout_sec=None):
+            calls.append(list(args))
+            if args[0] == "prepare-pool-slot":
+                return 0, {"ok": True, "conv_id": f"sidebar.conversation.c_stuck{len(calls)}",
+                           "mount_dir": str(self.parent_a), "slot_idle_ready": False}
+            if args[0] == "dismiss-backup-prompt":
+                dismissed["done"] = True
+                return 0, {"ok": True, "backup_skipped": True}
+            if args[0] == "conv-status":
+                return 0, {"ok": True, "conv_found": True, "in_progress": False, "needs_attention": not dismissed["done"]}
+            return 0, {"ok": True}
+
+        mod.run_helper_json = fake_run_helper
+        orig_sleep = mod.time.sleep
+        mod.time.sleep = lambda _s: None
+        try:
+            ns = mod.argparse.Namespace(dir=str(self.parent_a), count=1)
+            self.assertEqual(mod.cmd_prepare_pool(ns), 0)
+            self.assertEqual([c[0] for c in calls].count("dismiss-backup-prompt"), 1, calls)
+            entry = mod.load_pool()["conversations"]["sidebar.conversation.c_stuck1"]
+            self.assertNotIn("last_outcome", entry)
+
+            # 等待超时仍未空闲：登记为 needs_attention，派活候选会排除它。
+            mod.wait_prepared_slot_idle = lambda cid, max_wait_sec=0: False
+            calls.clear()
+            self.assertEqual(mod.cmd_prepare_pool(ns), 0)
+            pool = mod.load_pool()
+            stuck = "sidebar.conversation.c_stuck1"
+            self.assertEqual(pool["conversations"][stuck]["last_outcome"], "needs_attention")
+            preferred, excluded = mod.pool_candidates_for_mount(pool, str(self.parent_a))
+            self.assertNotIn(stuck, preferred)
+            self.assertIn(stuck, excluded)
+        finally:
+            mod.time.sleep = orig_sleep
+
     def test_native_helper_folder_menu_error_distinguishes_menu_empty_from_unconnected(self):
         """原生 helper 明确区分「已授权但菜单为空(未就绪)」「已授权但菜单不匹配」与「目录未授权」。"""
         self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")

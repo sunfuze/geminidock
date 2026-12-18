@@ -2325,11 +2325,19 @@ def wait_prepared_slot_idle(cid: str, max_wait_sec: float = 15.0) -> bool:
     if not cid or max_wait_sec <= 0:
         return True
     deadline = time.time() + max_wait_sec
+    dismissed = False
     while time.time() < deadline:
         chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=10.0)
         if chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
             if not chk_data.get("in_progress") and not chk_data.get("needs_attention"):
                 return True
+            if chk_data.get("needs_attention") and not dismissed:
+                # 初始化消息同样会触发挂载目录备份；目录过大时卡在「备份上限」卡片等人点「继续」。
+                # 调用方已持有 dispatch 锁，这里直接点一次「继续」跳过备份。
+                dismissed = True
+                d_code, d_data = run_helper_json(["dismiss-backup-prompt"])
+                if d_code == 0 and d_data.get("backup_skipped"):
+                    eprint(f"[gemini-app-run] 槽位 {cid} 初始化时遇到备份上限提示，已点击「继续」跳过备份。")
         else:
             # 假 helper 或无法读取侧边栏时不无限卡住
             return True
@@ -2407,7 +2415,7 @@ def cmd_prepare_pool(args) -> int:
                 if cid:
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
-                    pool.setdefault("conversations", {})[cid] = {
+                    entry = {
                         "mount_dir": os.path.realpath(mount_dir),
                         "status": "idle",
                         "busy_pid": 0,
@@ -2415,9 +2423,17 @@ def cmd_prepare_pool(args) -> int:
                         "turns": 0,
                         "last_used_ts": time.time(),
                     }
+                    if slot_idle_ready is False:
+                        # 仍在转圈或等人确认的槽位不能拿来派活，登记为 needs_attention 避免被复用。
+                        entry["last_done"] = False
+                        entry["last_outcome"] = "needs_attention"
+                    pool.setdefault("conversations", {})[cid] = entry
                     save_pool(pool)
                 created += 1
-                suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
+                suffix = "" if slot_idle_ready is not False else (
+                    "（警告：槽位初始化未结束，可能卡在备份或确认提示，已标记为不可复用；"
+                    "请在 Gemini.app 打开该会话处理，或换更小的父目录）"
+                )
                 print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
             else:
                 eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")

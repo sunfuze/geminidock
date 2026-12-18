@@ -247,6 +247,10 @@ bash install.sh && bash scripts/doctor.sh
 | **退出码 `13`** | 目录未连接、槽位全忙达到重试上限、或手动关闭了 Gemini.app | 在 Gemini 设置添加父目录并跑 `geminidock prepare-pool --dir <父目录> --count 2` |
 | **退出码 `14`（含 `MAYBE_SENT`）** | 已点发送但 UI 未及时清空，为防重复派发未再重试 | 先检查对应对话是否已收到任务，再决定追问或重派 |
 | **退出码 `16` / `17` / `124`** | 对话提前停顿无 `DONE` / 等人工确认超时 / 总超时 | 读已生成的 `result.md`，用 `geminidock status --all` 拿 `conv_id` 追问续跑 |
+| **侧栏有「初始化后台复用会话」一直转圈或显示「需要注意」** | Gemini 在每次任务前会备份关联的文件夹。挂载目录太大（如整个 `~` 或 `~/Workspace`）时会弹出「备份上限 / 不备份继续」卡片，初始化消息停在那里等人点「继续」 | 新版 `prepare-pool` 会自动点一次「继续」；仍未空闲的槽位会被标记为不可复用。已卡住的会话：在 Gemini.app 里打开它点「继续」或停止，或跑 `geminidock dismiss-backup-prompt`。根本办法是关联更小的项目父目录（如 `~/Workspace/oss`），不要关联整个家目录 |
+| **`prepare-pool` 报「文件夹菜单为空」或建不了新槽位** | Gemini.app 主窗口未唤醒，或界面被卡住的会话、更新提示（Update available）占着 | 切到 Gemini.app 点一下输入框或「文件夹」按钮后重试；有更新就先更新并重启 Gemini.app。可用 `geminidock pool-status` 查看已有空闲槽位，避免重复预建 |
+| **Gemini.app 弹出「Task settings / 任务设置」窗口** | GeminiDock 不会打开这个窗口。它通常来自点了备份上限卡片里的设置链接（`gemini://settings/tasks`），或宿主 Agent 自行操作了 Gemini 界面 | 用窗口左上角关闭按钮或 `⌘W` 关掉，**不要让 Agent 去点窗口里的按钮**，以免误改备份、保持唤醒或关联文件夹等设置。之后用 `geminidock check` 核对「已连接目录数」是否变化 |
+| **侧栏堆满槽位会话** | 每个用过的槽位保留 2 小时用于追问，期间新任务只能另建槽位 | 任务结束后会自动删除超过每目录 3 个的旧空闲槽位（`GEMINI_APP_RUN_AUTO_DELETE_CONVS=0` 可关闭）。手动清理：`geminidock prune-convs` 预览，再执行它打印的 `--yes --ids …` 命令 |
 
 ---
 
